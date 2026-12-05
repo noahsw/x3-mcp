@@ -347,7 +347,7 @@ const EMPTY_LOCAL_DB: LocalFileDb = {
   revocationEpoch: 0,
 };
 
-class LocalFileStore implements DataStore {
+export class LocalFileStore implements DataStore {
   readonly backend = 'local-file' as const;
   private filePath: string;
   private rateLimits = new Map<string, { count: number; expiresAt: number }>();
@@ -520,6 +520,10 @@ class LocalFileStore implements DataStore {
 }
 
 let _store: DataStore | null = null;
+
+export function setStoreForTesting(store: DataStore | null): void {
+  _store = store;
+}
 
 export function getStore(): DataStore {
   if (_store) return _store;

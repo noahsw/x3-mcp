@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "tsx watch scripts/dev.ts",
     "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
     "extract-tokens": "node scripts/extract-tokens.mjs",
     "test:sync": "tsx scripts/test-sync.ts",
     "test:mcp": "tsx scripts/test-mcp.ts"

@@ -69,7 +69,7 @@ function round(n: number, decimals = 2): number {
   return Math.round(n * factor) / factor;
 }
 
-function parseHeartRate(raw: unknown): HeartRateSummary | undefined {
+export function parseHeartRate(raw: unknown): HeartRateSummary | undefined {
   if (!raw) return undefined;
   try {
     const parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as {
@@ -89,7 +89,7 @@ function parseHeartRate(raw: unknown): HeartRateSummary | undefined {
   }
 }
 
-function formatBandLabel(type: string, bands: BandEntry[]): string {
+export function formatBandLabel(type: string, bands: BandEntry[]): string {
   const typePrefix =
     type === 'paraforce' ? 'ParaForce' : type === 'original' ? 'Original' : type || 'Unknown';
   if (!bands || bands.length === 0) return typePrefix;
@@ -123,7 +123,7 @@ function toCompactWorkoutConfig(raw: Record<string, unknown>): WorkoutConfig {
   };
 }
 
-function toCompactWorkout(raw: Record<string, unknown>): CompactWorkout {
+export function toCompactWorkout(raw: Record<string, unknown>): CompactWorkout {
   const createdAt = String(raw.created_at ?? raw.updated_at ?? '');
   return {
     id: String(raw.id),
@@ -164,7 +164,7 @@ function meanOrUndefined(values: Array<number | undefined>, decimals = 2): numbe
   return round(valid.reduce((a, b) => a + b, 0) / valid.length, decimals);
 }
 
-function toCompactExerciseWithReps(raw: Record<string, unknown>): {
+export function toCompactExerciseWithReps(raw: Record<string, unknown>): {
   exercise: CompactExercise;
   repsRecord: ExerciseRepsRecord;
 } {
