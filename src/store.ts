@@ -1,4 +1,5 @@
 import { Redis } from '@upstash/redis';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -24,7 +25,82 @@ const KEYS = {
   exerciseReps: 'x3:exercise_reps',
   oauthClientPrefix: 'x3:oauth:client:',
   oauthCodePrefix: 'x3:oauth:code:',
+  oauthRefreshPrefix: 'x3:oauth:rt:',
+  oauthRevocationEpoch: 'x3:oauth:revocation_epoch',
+  rateLimitPrefix: 'x3:rl:',
 } as const;
+
+interface EncryptedBlob {
+  enc: 'aes-256-gcm';
+  iv: string;
+  tag: string;
+  data: string;
+}
+
+function deriveAuthEncryptionKey(): Buffer | null {
+  const secret = process.env.MCP_API_KEY?.trim() || process.env.MCP_PASSPHRASE?.trim();
+  if (!secret) return null;
+  return Buffer.from(
+    crypto.hkdfSync('sha256', Buffer.from(secret, 'utf-8'), 'x3-mcp:auth:v1', 'auth-tokens', 32)
+  );
+}
+
+function isEncryptedBlob(val: unknown): val is EncryptedBlob {
+  return (
+    Boolean(val) &&
+    typeof val === 'object' &&
+    (val as EncryptedBlob).enc === 'aes-256-gcm' &&
+    typeof (val as EncryptedBlob).iv === 'string' &&
+    typeof (val as EncryptedBlob).tag === 'string' &&
+    typeof (val as EncryptedBlob).data === 'string'
+  );
+}
+
+function encryptTokens(tokens: X3AuthTokens): X3AuthTokens | EncryptedBlob {
+  const key = deriveAuthEncryptionKey();
+  if (!key) return tokens;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([
+    cipher.update(JSON.stringify(tokens), 'utf-8'),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return {
+    enc: 'aes-256-gcm',
+    iv: iv.toString('base64url'),
+    tag: tag.toString('base64url'),
+    data: ciphertext.toString('base64url'),
+  };
+}
+
+function decryptTokens(raw: unknown): { tokens: X3AuthTokens | null; wasPlaintext: boolean } {
+  if (!raw || typeof raw !== 'object') return { tokens: null, wasPlaintext: false };
+  if (isEncryptedBlob(raw)) {
+    const key = deriveAuthEncryptionKey();
+    if (!key) return { tokens: null, wasPlaintext: false };
+    try {
+      const decipher = crypto.createDecipheriv(
+        'aes-256-gcm',
+        key,
+        Buffer.from(raw.iv, 'base64url')
+      );
+      decipher.setAuthTag(Buffer.from(raw.tag, 'base64url'));
+      const plaintext = Buffer.concat([
+        decipher.update(Buffer.from(raw.data, 'base64url')),
+        decipher.final(),
+      ]).toString('utf-8');
+      return { tokens: JSON.parse(plaintext) as X3AuthTokens, wasPlaintext: false };
+    } catch {
+      return { tokens: null, wasPlaintext: false };
+    }
+  }
+  const candidate = raw as Partial<X3AuthTokens>;
+  if (typeof candidate.accessToken === 'string') {
+    return { tokens: candidate as X3AuthTokens, wasPlaintext: true };
+  }
+  return { tokens: null, wasPlaintext: false };
+}
 
 export interface DataStore {
   readonly backend: 'upstash-redis' | 'local-file';
@@ -50,17 +126,26 @@ export interface DataStore {
   upsertExerciseReps(items: ExerciseRepsRecord[], deletes: string[]): Promise<void>;
 
   getOAuthClient(clientId: string): Promise<OAuthClientRecord | null>;
-  setOAuthClient(record: OAuthClientRecord): Promise<void>;
+  setOAuthClient(record: OAuthClientRecord, ttlSeconds?: number): Promise<void>;
 
   getOAuthCode(code: string): Promise<OAuthCodeRecord | null>;
   setOAuthCode(code: string, record: OAuthCodeRecord, ttlSeconds: number): Promise<void>;
   deleteOAuthCode(code: string): Promise<void>;
+
+  getRevocationEpoch(): Promise<number>;
+  hasRefreshTokenJti(jti: string): Promise<boolean>;
+  setRefreshTokenJti(jti: string, ttlSeconds: number): Promise<void>;
+  deleteRefreshTokenJti(jti: string): Promise<void>;
+
+  incrementRateLimit(bucket: string, windowSeconds: number): Promise<number>;
 }
 
 const DEFAULT_SYNC_META: SyncMeta = {
   hashes: {},
   cursors: {},
 };
+
+const DEFAULT_CLIENT_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
 
 function parseHashMap<T>(raw: Record<string, unknown> | null): Record<string, T> {
   if (!raw) return {};
@@ -88,11 +173,17 @@ class UpstashStore implements DataStore {
   }
 
   async getAuthTokens(): Promise<X3AuthTokens | null> {
-    return (await this.redis.get<X3AuthTokens>(KEYS.auth)) ?? null;
+    const raw = await this.redis.get<unknown>(KEYS.auth);
+    const { tokens, wasPlaintext } = decryptTokens(raw);
+    // Seamlessly upgrade legacy plaintext auth record in Redis to AES-256-GCM
+    if (tokens && wasPlaintext && deriveAuthEncryptionKey()) {
+      await this.setAuthTokens(tokens).catch(() => {});
+    }
+    return tokens;
   }
 
   async setAuthTokens(tokens: X3AuthTokens): Promise<void> {
-    await this.redis.set(KEYS.auth, tokens);
+    await this.redis.set(KEYS.auth, encryptTokens(tokens));
   }
 
   async getSyncMeta(): Promise<SyncMeta> {
@@ -114,7 +205,6 @@ class UpstashStore implements DataStore {
     deletes: string[]
   ): Promise<void> {
     if (items.length > 0) {
-      // Chunk writes to stay well under Upstash REST request size limits
       const chunkSize = 25;
       for (let i = 0; i < items.length; i += chunkSize) {
         const chunk = items.slice(i, i + chunkSize);
@@ -161,9 +251,9 @@ class UpstashStore implements DataStore {
   async getExerciseRepsByIds(ids: string[]): Promise<Record<string, CompactRep[]>> {
     if (ids.length === 0) return {};
     const raw = await this.redis.hmget<Record<string, unknown>>(KEYS.exerciseReps, ...ids);
-    const parsed = parseHashMap<CompactRep[]>(raw);
-    return parsed;
+    return parseHashMap<CompactRep[]>(raw);
   }
+
   async upsertExerciseReps(items: ExerciseRepsRecord[], deletes: string[]) {
     if (items.length > 0) {
       const chunkSize = 20;
@@ -185,8 +275,8 @@ class UpstashStore implements DataStore {
     return (await this.redis.get<OAuthClientRecord>(`${KEYS.oauthClientPrefix}${clientId}`)) ?? null;
   }
 
-  async setOAuthClient(record: OAuthClientRecord): Promise<void> {
-    await this.redis.set(`${KEYS.oauthClientPrefix}${record.clientId}`, record);
+  async setOAuthClient(record: OAuthClientRecord, ttlSeconds = DEFAULT_CLIENT_TTL_SEC): Promise<void> {
+    await this.redis.set(`${KEYS.oauthClientPrefix}${record.clientId}`, record, { ex: ttlSeconds });
   }
 
   async getOAuthCode(code: string): Promise<OAuthCodeRecord | null> {
@@ -200,10 +290,37 @@ class UpstashStore implements DataStore {
   async deleteOAuthCode(code: string): Promise<void> {
     await this.redis.del(`${KEYS.oauthCodePrefix}${code}`);
   }
+
+  async getRevocationEpoch(): Promise<number> {
+    const val = await this.redis.get<number>(KEYS.oauthRevocationEpoch);
+    return typeof val === 'number' && Number.isFinite(val) ? val : 0;
+  }
+
+  async hasRefreshTokenJti(jti: string): Promise<boolean> {
+    const val = await this.redis.get<unknown>(`${KEYS.oauthRefreshPrefix}${jti}`);
+    return val !== null && val !== undefined;
+  }
+
+  async setRefreshTokenJti(jti: string, ttlSeconds: number): Promise<void> {
+    await this.redis.set(`${KEYS.oauthRefreshPrefix}${jti}`, 1, { ex: ttlSeconds });
+  }
+
+  async deleteRefreshTokenJti(jti: string): Promise<void> {
+    await this.redis.del(`${KEYS.oauthRefreshPrefix}${jti}`);
+  }
+
+  async incrementRateLimit(bucket: string, windowSeconds: number): Promise<number> {
+    const key = `${KEYS.rateLimitPrefix}${bucket}`;
+    const count = await this.redis.incr(key);
+    if (count === 1) {
+      await this.redis.expire(key, windowSeconds);
+    }
+    return count;
+  }
 }
 
 interface LocalFileDb {
-  auth: X3AuthTokens | null;
+  auth: X3AuthTokens | EncryptedBlob | null;
   syncMeta: SyncMeta;
   exerciseConfigs: Record<string, ExerciseConfig>;
   workoutConfigs: Record<string, WorkoutConfig>;
@@ -212,6 +329,8 @@ interface LocalFileDb {
   exerciseReps: Record<string, CompactRep[]>;
   oauthClients: Record<string, OAuthClientRecord>;
   oauthCodes: Record<string, OAuthCodeRecord>;
+  oauthRefreshJtis: Record<string, number>;
+  revocationEpoch: number;
 }
 
 const EMPTY_LOCAL_DB: LocalFileDb = {
@@ -224,11 +343,14 @@ const EMPTY_LOCAL_DB: LocalFileDb = {
   exerciseReps: {},
   oauthClients: {},
   oauthCodes: {},
+  oauthRefreshJtis: {},
+  revocationEpoch: 0,
 };
 
 class LocalFileStore implements DataStore {
   readonly backend = 'local-file' as const;
   private filePath: string;
+  private rateLimits = new Map<string, { count: number; expiresAt: number }>();
 
   constructor(filePath?: string) {
     this.filePath = filePath ?? path.resolve(process.cwd(), '.local-cache', 'x3-store.json');
@@ -245,15 +367,20 @@ class LocalFileStore implements DataStore {
 
   private async write(db: LocalFileDb): Promise<void> {
     await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    await fs.writeFile(this.filePath, JSON.stringify(db, null, 2), 'utf-8');
+    await fs.writeFile(this.filePath, JSON.stringify(db, null, 2), { encoding: 'utf-8', mode: 0o600 });
   }
 
   async getAuthTokens() {
-    return (await this.read()).auth;
+    const db = await this.read();
+    const { tokens, wasPlaintext } = decryptTokens(db.auth);
+    if (tokens && wasPlaintext && deriveAuthEncryptionKey()) {
+      await this.setAuthTokens(tokens);
+    }
+    return tokens;
   }
   async setAuthTokens(tokens: X3AuthTokens) {
     const db = await this.read();
-    db.auth = tokens;
+    db.auth = encryptTokens(tokens);
     await this.write(db);
   }
 
@@ -350,6 +477,45 @@ class LocalFileStore implements DataStore {
     const db = await this.read();
     delete db.oauthCodes[code];
     await this.write(db);
+  }
+
+  async getRevocationEpoch() {
+    return (await this.read()).revocationEpoch ?? 0;
+  }
+
+  async hasRefreshTokenJti(jti: string) {
+    const db = await this.read();
+    const exp = db.oauthRefreshJtis[jti];
+    if (!exp) return false;
+    if (Date.now() > exp) {
+      delete db.oauthRefreshJtis[jti];
+      await this.write(db);
+      return false;
+    }
+    return true;
+  }
+
+  async setRefreshTokenJti(jti: string, ttlSeconds: number) {
+    const db = await this.read();
+    db.oauthRefreshJtis[jti] = Date.now() + ttlSeconds * 1000;
+    await this.write(db);
+  }
+
+  async deleteRefreshTokenJti(jti: string) {
+    const db = await this.read();
+    delete db.oauthRefreshJtis[jti];
+    await this.write(db);
+  }
+
+  async incrementRateLimit(bucket: string, windowSeconds: number): Promise<number> {
+    const now = Date.now();
+    const entry = this.rateLimits.get(bucket);
+    if (!entry || now >= entry.expiresAt) {
+      this.rateLimits.set(bucket, { count: 1, expiresAt: now + windowSeconds * 1000 });
+      return 1;
+    }
+    entry.count += 1;
+    return entry.count;
   }
 }
 

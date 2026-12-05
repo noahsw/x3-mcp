@@ -58,7 +58,8 @@ async function x3Fetch<T>(path: string, body?: unknown): Promise<T> {
   }
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`X3 sync ${path} failed (${res.status}): ${text.slice(0, 300)}`);
+    console.error(`X3 sync ${path} failed (${res.status}): ${text.slice(0, 300)}`);
+    throw new Error(`Upstream X3 sync request failed (HTTP ${res.status})`);
   }
   return (await res.json()) as T;
 }

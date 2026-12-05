@@ -70,8 +70,9 @@ export async function refreshX3Token(currentRefreshToken?: string): Promise<X3Au
 
     if (!res.ok) {
       const body = await res.text();
+      console.error(`Auth0 refresh failed (${res.status}): ${body.slice(0, 300)}`);
       metric('x3.auth.refresh', 1, { outcome: 'error' });
-      throw new Error(`Auth0 refresh failed (${res.status}): ${body.slice(0, 300)}`);
+      throw new Error(`Upstream Auth0 token refresh failed (HTTP ${res.status})`);
     }
 
     const json = (await res.json()) as {

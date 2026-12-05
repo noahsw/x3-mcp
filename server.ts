@@ -3,39 +3,34 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { createX3McpServer } from './src/mcp.js';
 import { getOrigin, registerOAuthRoutes, verifyBearerHeader } from './src/oauth.js';
-import { getStore } from './src/store.js';
 
 const app = new Hono();
 
-app.use(
-  '*',
-  cors({
-    origin: '*',
-    allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization', 'Mcp-Session-Id', 'MCP-Protocol-Version'],
-    exposeHeaders: ['Mcp-Session-Id', 'WWW-Authenticate'],
-  })
-);
-
-// Public health & info endpoint
-app.get('/', (c) => {
-  return c.json({
-    name: 'x3-force-mcp',
-    status: 'ok',
-    mcpEndpoint: `${getOrigin(c)}/mcp`,
-    storageBackend: getStore().backend,
-  });
+// Baseline security headers for all responses
+app.use('*', async (c, next) => {
+  await next();
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('Referrer-Policy', 'no-referrer');
+  c.header('X-Frame-Options', 'DENY');
 });
 
-app.get('/health', async (c) => {
-  const store = getStore();
-  const meta = await store.getSyncMeta();
-  return c.json({
-    status: 'ok',
-    storageBackend: store.backend,
-    lastSyncedAt: meta.lastSyncedAt ?? null,
-    lastCheckedAt: meta.lastCheckedAt ?? null,
-  });
+// Scope CORS strictly to MCP and OAuth discovery endpoints (not /oauth/authorize or /oauth/register)
+const mcpCors = cors({
+  origin: '*',
+  allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+  allowHeaders: ['Content-Type', 'Authorization', 'Mcp-Session-Id', 'MCP-Protocol-Version'],
+  exposeHeaders: ['Mcp-Session-Id', 'WWW-Authenticate'],
+});
+app.use('/mcp', mcpCors);
+app.use('/.well-known/*', mcpCors);
+
+// Minimal public info & health endpoints (no Redis hits, no workout metadata)
+app.get('/', (c) => {
+  return c.json({ name: 'x3-force-mcp', status: 'ok' });
+});
+
+app.get('/health', (c) => {
+  return c.json({ status: 'ok' });
 });
 
 // OAuth 2.1 Discovery, Dynamic Client Registration, Authorize, and Token endpoints
@@ -43,7 +38,10 @@ registerOAuthRoutes(app);
 
 // Streamable HTTP MCP Endpoint (stateless per-request transport for Vercel Serverless)
 app.all('/mcp', async (c) => {
-  if (!verifyBearerHeader(c.req.header('authorization'))) {
+  c.header('Cache-Control', 'no-store');
+  c.header('Pragma', 'no-cache');
+
+  if (!(await verifyBearerHeader(c.req.header('authorization')))) {
     const origin = getOrigin(c);
     c.header(
       'WWW-Authenticate',
