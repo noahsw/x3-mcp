@@ -361,13 +361,225 @@ export function buildExerciseTrends(
       exerciseName: ex.exerciseName,
       band: ex.bandLabel,
       reps: ex.repCount,
+      fullReps: ex.fullRepCount,
+      partialReps: ex.partialRepCount,
       peakForce: ex.peakForce,
+      top5AvgPeakForce: ex.top5AvgPeakForce,
       avgPeakForce: ex.avgPeakForce,
+      fullRepAvgMeanForce: ex.fullRepAvgMeanForce,
+      fullRepAvgForceFullness: ex.fullRepAvgForceFullness,
       totalForceScore: ex.totalForceScore,
       durationSec: ex.durationSec,
       avgRepDurationSec: ex.avgRepDurationSec,
+      avgConcentricSec: ex.avgConcentricSec,
+      avgEccentricSec: ex.avgEccentricSec,
       note: ex.note || undefined,
     })),
+  };
+}
+
+export function buildStrengthIndex(
+  dataset: Dataset,
+  params: {
+    exercise: string;
+    startDate?: string;
+    endDate?: string;
+    bandFilter?: string;
+    excludeNotedSets?: boolean;
+    includeInaccurate?: boolean;
+  }
+) {
+  const isAll = normalizeQuery(params.exercise) === 'all';
+  const filtered = filterByDateRange(
+    dataset.exercises.filter((ex) => {
+      if (!isAll && !matchExerciseName(ex.exerciseName, params.exercise)) return false;
+      if (ex.repCount <= 0) return false;
+      if (!params.includeInaccurate && ex.isInaccurate) return false;
+      if (
+        params.bandFilter &&
+        !normalizeQuery(ex.bandLabel).includes(normalizeQuery(params.bandFilter))
+      ) {
+        return false;
+      }
+      return true;
+    }),
+    params.startDate,
+    params.endDate
+  ).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+  if (filtered.length === 0) {
+    const available = Array.from(
+      new Set(dataset.exercises.filter((e) => e.repCount > 0).map((e) => e.exerciseName))
+    ).sort();
+    return {
+      query: params.exercise,
+      matchedCount: 0,
+      availableExercises: available,
+      message: `No completed sets found matching "${params.exercise}".`,
+    };
+  }
+
+  const avgNum = (nums: Array<number | undefined>, decimals = 2): number | null => {
+    const valid = nums.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    if (valid.length === 0) return null;
+    return round(valid.reduce((a, b) => a + b, 0) / valid.length, decimals);
+  };
+
+  const scoreBandGroup = (sets: HydratedExercise[]) => {
+    const annotated = sets.map((ex) => {
+      const workoutNote = dataset.workoutsById[ex.workoutId]?.note?.trim() || '';
+      const exNote = ex.note?.trim() || '';
+      const combinedNote = [exNote, workoutNote].filter(Boolean).join(' | ');
+      return { ex, note: combinedNote };
+    });
+
+    const cleanPool = params.excludeNotedSets
+      ? annotated.filter((s) => !s.note)
+      : annotated;
+    const baselineSlice = (cleanPool.length > 0 ? cleanPool : annotated).slice(
+      0,
+      Math.min(3, (cleanPool.length > 0 ? cleanPool : annotated).length)
+    );
+
+    const baselineTop5Peak =
+      avgNum(baselineSlice.map((s) => s.ex.top5AvgPeakForce ?? s.ex.peakForce), 1) ?? 1;
+    const baselineMeanForce = avgNum(
+      baselineSlice.map((s) => s.ex.fullRepAvgMeanForce),
+      1
+    );
+    const baselineFullReps = Math.max(
+      1,
+      avgNum(baselineSlice.map((s) => s.ex.fullRepCount ?? s.ex.repCount), 1) ?? 1
+    );
+
+    const scoredSets = annotated.map(({ ex, note }) => {
+      const top5 = ex.top5AvgPeakForce ?? ex.peakForce;
+      const fullReps = ex.fullRepCount ?? ex.repCount;
+      const peakRatio = baselineTop5Peak > 0 ? top5 / baselineTop5Peak : 1;
+      const meanRatio =
+        baselineMeanForce && ex.fullRepAvgMeanForce
+          ? ex.fullRepAvgMeanForce / baselineMeanForce
+          : peakRatio;
+      const forceRatio = 0.5 * peakRatio + 0.5 * meanRatio;
+      const capacityFactor = 1 + 0.25 * Math.log2(Math.max(1, fullReps) / baselineFullReps);
+      const bandStrengthIndex = round(100 * forceRatio * capacityFactor, 1);
+
+      return {
+        date: ex.date,
+        workoutId: ex.workoutId,
+        bandStrengthIndex,
+        top5AvgPeakForce: top5,
+        peakForce: ex.peakForce,
+        fullRepAvgMeanForce: ex.fullRepAvgMeanForce ?? null,
+        fullReps,
+        partialReps: ex.partialRepCount ?? 0,
+        totalReps: ex.repCount,
+        totalForceScore: ex.totalForceScore,
+        avgRepDurationSec: ex.avgRepDurationSec,
+        avgConcentricSec: ex.avgConcentricSec ?? null,
+        avgEccentricSec: ex.avgEccentricSec ?? null,
+        forceFullness: ex.fullRepAvgForceFullness ?? null,
+        timeAbove80PctPeakSec: ex.avgTimeAbove80PctPeakSec ?? null,
+        note: note || undefined,
+      };
+    });
+
+    const usable = params.excludeNotedSets ? scoredSets.filter((s) => !s.note) : scoredSets;
+    const trendSource = usable.length > 0 ? usable : scoredSets;
+    const windowSize = Math.min(3, Math.max(1, Math.floor(trendSource.length / 2)));
+    const early = trendSource.slice(0, windowSize);
+    const recent = trendSource.slice(-windowSize);
+
+    const earlyTempo = avgNum(early.map((s) => s.avgRepDurationSec), 2);
+    const recentTempo = avgNum(recent.map((s) => s.avgRepDurationSec), 2);
+    const tempoDeltaSec =
+      earlyTempo !== null && recentTempo !== null ? round(recentTempo - earlyTempo, 2) : null;
+
+    const recentIndex = avgNum(recent.map((s) => s.bandStrengthIndex), 1);
+    const earlyIndex = avgNum(early.map((s) => s.bandStrengthIndex), 1);
+    const peakIndex = Math.max(...trendSource.map((s) => s.bandStrengthIndex));
+    const peakSet = trendSource.find((s) => s.bandStrengthIndex === peakIndex);
+
+    return {
+      setCount: scoredSets.length,
+      notedSetCount: scoredSets.filter((s) => Boolean(s.note)).length,
+      dateRange: {
+        firstDate: scoredSets[0].date,
+        latestDate: scoredSets[scoredSets.length - 1].date,
+      },
+      baseline: {
+        setsUsed: baselineSlice.length,
+        top5AvgPeakForce: baselineTop5Peak,
+        fullRepAvgMeanForce: baselineMeanForce,
+        fullReps: baselineFullReps,
+      },
+      summary: {
+        latestBandStrengthIndex: trendSource[trendSource.length - 1].bandStrengthIndex,
+        recentAvgIndex: recentIndex,
+        earlyAvgIndex: earlyIndex,
+        indexDeltaRecentVsEarly:
+          recentIndex !== null && earlyIndex !== null ? round(recentIndex - earlyIndex, 1) : null,
+        peakBandStrengthIndex: peakIndex,
+        peakDate: peakSet?.date ?? null,
+        recentAvgTop5PeakForce: avgNum(recent.map((s) => s.top5AvgPeakForce), 1),
+        recentAvgMeanForce: avgNum(recent.map((s) => s.fullRepAvgMeanForce ?? undefined), 1),
+        recentAvgFullReps: avgNum(recent.map((s) => s.fullReps), 1),
+        recentAvgPartialReps: avgNum(recent.map((s) => s.partialReps), 1),
+        recentAvgForceFullness: avgNum(recent.map((s) => s.forceFullness ?? undefined), 3),
+        recentAvgConcentricSec: avgNum(recent.map((s) => s.avgConcentricSec ?? undefined), 2),
+        recentAvgEccentricSec: avgNum(recent.map((s) => s.avgEccentricSec ?? undefined), 2),
+        tempoDeltaSec,
+        tempoShiftDetected: tempoDeltaSec !== null && Math.abs(tempoDeltaSec) >= 0.5,
+      },
+      sets: isAll ? undefined : scoredSets,
+    };
+  };
+
+  // Group by exerciseName -> bandLabel
+  const byExercise = new Map<string, HydratedExercise[]>();
+  for (const ex of filtered) {
+    const arr = byExercise.get(ex.exerciseName) ?? [];
+    arr.push(ex);
+    byExercise.set(ex.exerciseName, arr);
+  }
+
+  const exercises = Array.from(byExercise.entries())
+    .sort((a, b) => b[1].length - a[1].length)
+    .map(([exerciseName, list]) => {
+      const byBand = new Map<string, HydratedExercise[]>();
+      for (const ex of list) {
+        const b = byBand.get(ex.bandLabel) ?? [];
+        b.push(ex);
+        byBand.set(ex.bandLabel, b);
+      }
+
+      const bands = Array.from(byBand.entries())
+        .map(([band, bandSets]) => ({
+          band,
+          ...scoreBandGroup(bandSets),
+        }))
+        .sort((a, b) => b.dateRange.latestDate.localeCompare(a.dateRange.latestDate));
+
+      return {
+        exerciseName,
+        totalSets: list.length,
+        latestBand: bands[0]?.band ?? null,
+        bands,
+      };
+    });
+
+  return {
+    query: params.exercise,
+    excludeNotedSets: Boolean(params.excludeNotedSets),
+    methodology: {
+      bandStrengthIndex:
+        '100 = baseline of first up to 3 clean sets on the same exact band. Combines tempo-independent force (50% top5AvgPeakForce + 50% fullRepAvgMeanForce from the 40Hz rep curve) with a diminishing-returns full-rep capacity factor (1 + 0.25 * log2(fullReps / baselineFullReps)).',
+      fullVsPartialReps:
+        'Full reps are reps reaching >= 85% of the set top5AvgPeakForce; lower-force end-of-set reps are tracked separately as partialReps so X3 diminishing-range partials never drag down strength averages.',
+      tempoAndControl:
+        'avgConcentricSec / avgEccentricSec split each rep at apexIndex; forceFullness (meanForce / peakForce) detects controlled tension vs. brief lockout spikes; tempoShiftDetected flags >= 0.5s average rep duration changes.',
+    },
+    exercises,
   };
 }
 

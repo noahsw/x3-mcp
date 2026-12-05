@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   buildExerciseTrends,
   buildOverview,
+  buildStrengthIndex,
   comparePeriods,
   filterByDateRange,
   loadDataset,
@@ -212,6 +213,59 @@ export function createX3McpServer(): McpServer {
             startDate,
             endDate,
             bandFilter,
+            includeInaccurate,
+          }),
+          syncStatus: freshness,
+        };
+      })
+  );
+
+  server.registerTool(
+    'get_strength_index',
+    {
+      title: 'Get Band-Normalized Strength Index',
+      description:
+        'Computes a band-normalized, tempo-aware X3 Strength Index using 40Hz per-rep force-curve physics (top5AvgPeakForce, full-rep meanForce, full vs. diminishing-range partial reps, concentric/eccentric tempo split, forceFullness control ratio, and tempo-shift detection). Pass a specific exercise (e.g. "Chest Press", "Deadlift") for full set-by-set scoring, or "all" for a compact summary across every lift.',
+      inputSchema: {
+        exercise: z
+          .string()
+          .min(1)
+          .describe('Exercise name (e.g. "Chest Press", "Deadlift") or "all" for every exercise'),
+        bandFilter: z
+          .string()
+          .optional()
+          .describe('Optional band filter (e.g. "light gray", "paraforce", "white")'),
+        startDate: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe('Optional inclusive start date (YYYY-MM-DD)'),
+        endDate: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional()
+          .describe('Optional inclusive end date (YYYY-MM-DD)'),
+        excludeNotedSets: z
+          .boolean()
+          .default(false)
+          .describe('Set true to exclude sets with exercise/workout notes (e.g. pain/injury tweaks) from baseline and trend averages'),
+        includeInaccurate: z
+          .boolean()
+          .default(false)
+          .describe('Include sets flagged inaccurate by the X3 Force bar'),
+      },
+    },
+    async ({ exercise, bandFilter, startDate, endDate, excludeNotedSets, includeInaccurate }) =>
+      runTool('get_strength_index', async () => {
+        const freshness = await ensureFreshData();
+        const dataset = await loadDataset();
+        return {
+          ...buildStrengthIndex(dataset, {
+            exercise,
+            bandFilter,
+            startDate,
+            endDate,
+            excludeNotedSets,
             includeInaccurate,
           }),
           syncStatus: freshness,

@@ -79,6 +79,12 @@ export interface CompactRep {
   score: number;
   durationSec: number;
   apexIndex?: number;
+  meanForce?: number;
+  concentricSec?: number;
+  eccentricSec?: number;
+  forceFullness?: number;
+  timeAbove80PctPeakSec?: number;
+  isFullRep?: boolean;
 }
 
 export interface CompactExercise {
@@ -100,6 +106,15 @@ export interface CompactExercise {
   peakForce: number;
   avgPeakForce: number;
   avgRepDurationSec: number;
+  top5AvgPeakForce?: number;
+  fullRepCount?: number;
+  partialRepCount?: number;
+  fullRepAvgPeakForce?: number;
+  fullRepAvgMeanForce?: number;
+  fullRepAvgForceFullness?: number;
+  avgConcentricSec?: number;
+  avgEccentricSec?: number;
+  avgTimeAbove80PctPeakSec?: number;
   isInaccurate: boolean;
   note: string;
 }

@@ -140,6 +140,30 @@ function toCompactWorkout(raw: Record<string, unknown>): CompactWorkout {
   };
 }
 
+function parseRepValues(raw: unknown): number[] {
+  if (!raw) return [];
+  let arr: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      arr = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(arr)) return [];
+  const nums: number[] = [];
+  for (const v of arr) {
+    if (typeof v === 'number' && Number.isFinite(v)) nums.push(v);
+  }
+  return nums;
+}
+
+function meanOrUndefined(values: Array<number | undefined>, decimals = 2): number | undefined {
+  const valid = values.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  if (valid.length === 0) return undefined;
+  return round(valid.reduce((a, b) => a + b, 0) / valid.length, decimals);
+}
+
 function toCompactExerciseWithReps(raw: Record<string, unknown>): {
   exercise: CompactExercise;
   repsRecord: ExerciseRepsRecord;
@@ -155,13 +179,52 @@ function toCompactExerciseWithReps(raw: Record<string, unknown>): {
     : [];
 
   const rawReps = Array.isArray(raw.repetitions) ? raw.repetitions : [];
-  const reps: CompactRep[] = rawReps.map((r: Record<string, unknown>, idx: number) => ({
-    rep: idx + 1,
-    peakForce: Number(r.peakForce ?? 0),
-    score: round(Number(r.score ?? 0), 2),
-    durationSec: round(Number(r.duration ?? 0) / 1000, 2),
-    apexIndex: typeof r.apexIndex === 'number' ? r.apexIndex : undefined,
-  }));
+  const reps: CompactRep[] = rawReps.map((r: Record<string, unknown>, idx: number) => {
+    const peakForce = Number(r.peakForce ?? 0);
+    const durationSec = round(Number(r.duration ?? 0) / 1000, 2);
+    const apexIndex = typeof r.apexIndex === 'number' ? r.apexIndex : undefined;
+    const samples = parseRepValues(r.values);
+
+    let meanForce: number | undefined;
+    let concentricSec: number | undefined;
+    let eccentricSec: number | undefined;
+    let forceFullness: number | undefined;
+    let timeAbove80PctPeakSec: number | undefined;
+
+    if (samples.length > 0) {
+      const sum = samples.reduce((a, b) => a + b, 0);
+      meanForce = round(sum / samples.length, 1);
+      if (peakForce > 0) {
+        forceFullness = round(meanForce / peakForce, 3);
+        const threshold = 0.8 * peakForce;
+        const aboveCount = samples.filter((v) => v >= threshold).length;
+        timeAbove80PctPeakSec = round((aboveCount / samples.length) * durationSec, 2);
+      }
+      if (
+        apexIndex !== undefined &&
+        samples.length >= 2 &&
+        apexIndex >= 0 &&
+        apexIndex < samples.length
+      ) {
+        const concRatio = apexIndex / (samples.length - 1);
+        concentricSec = round(durationSec * concRatio, 2);
+        eccentricSec = round(Math.max(0, durationSec - concentricSec), 2);
+      }
+    }
+
+    return {
+      rep: idx + 1,
+      peakForce,
+      score: round(Number(r.score ?? 0), 2),
+      durationSec,
+      apexIndex,
+      meanForce,
+      concentricSec,
+      eccentricSec,
+      forceFullness,
+      timeAbove80PctPeakSec,
+    };
+  });
 
   const totalForceScore = round(
     reps.reduce((acc, r) => acc + r.score, 0),
@@ -172,6 +235,42 @@ function toCompactExerciseWithReps(raw: Record<string, unknown>): {
     reps.length > 0 ? round(reps.reduce((a, r) => a + r.peakForce, 0) / reps.length, 1) : 0;
   const avgRepDurationSec =
     reps.length > 0 ? round(reps.reduce((a, r) => a + r.durationSec, 0) / reps.length, 2) : 0;
+
+  // Separate full reps (>= 85% of top-5 working peak) from X3 diminishing-range partial reps
+  let top5AvgPeakForce: number | undefined;
+  let fullRepCount: number | undefined;
+  let partialRepCount: number | undefined;
+  let fullRepAvgPeakForce: number | undefined;
+  let fullRepAvgMeanForce: number | undefined;
+  let fullRepAvgForceFullness: number | undefined;
+  let avgConcentricSec: number | undefined;
+  let avgEccentricSec: number | undefined;
+  let avgTimeAbove80PctPeakSec: number | undefined;
+
+  if (reps.length > 0) {
+    const topPeaks = reps
+      .map((r) => r.peakForce)
+      .sort((a, b) => b - a)
+      .slice(0, Math.min(5, reps.length));
+    top5AvgPeakForce = round(topPeaks.reduce((a, b) => a + b, 0) / topPeaks.length, 1);
+
+    const fullThreshold = top5AvgPeakForce * 0.85;
+    for (const r of reps) {
+      r.isFullRep = top5AvgPeakForce > 0 ? r.peakForce >= fullThreshold : false;
+    }
+
+    const fullReps = reps.filter((r) => r.isFullRep);
+    fullRepCount = fullReps.length;
+    partialRepCount = reps.length - fullReps.length;
+
+    const basis = fullReps.length > 0 ? fullReps : reps;
+    fullRepAvgPeakForce = meanOrUndefined(basis.map((r) => r.peakForce), 1);
+    fullRepAvgMeanForce = meanOrUndefined(basis.map((r) => r.meanForce), 1);
+    fullRepAvgForceFullness = meanOrUndefined(basis.map((r) => r.forceFullness), 3);
+    avgConcentricSec = meanOrUndefined(basis.map((r) => r.concentricSec), 2);
+    avgEccentricSec = meanOrUndefined(basis.map((r) => r.eccentricSec), 2);
+    avgTimeAbove80PctPeakSec = meanOrUndefined(basis.map((r) => r.timeAbove80PctPeakSec), 2);
+  }
 
   const repCountOverride =
     typeof raw.repCountOverride === 'number' ? raw.repCountOverride : null;
@@ -196,6 +295,15 @@ function toCompactExerciseWithReps(raw: Record<string, unknown>): {
       peakForce,
       avgPeakForce,
       avgRepDurationSec,
+      top5AvgPeakForce,
+      fullRepCount,
+      partialRepCount,
+      fullRepAvgPeakForce,
+      fullRepAvgMeanForce,
+      fullRepAvgForceFullness,
+      avgConcentricSec,
+      avgEccentricSec,
+      avgTimeAbove80PctPeakSec,
       isInaccurate: Boolean(raw.isInaccurate),
       note: typeof raw.note === 'string' ? raw.note : '',
     },

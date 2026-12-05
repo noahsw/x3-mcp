@@ -7,11 +7,12 @@ A personal, remote [Model Context Protocol (MCP)](https://modelcontextprotocol.i
 - **Incremental X3 Force Cloud Sync (`sync.jbcapp.com`):** Checks table hashes via `/get-hashes-v2` (~100ms) and cursor-paginates only new changes via `/get-changes`, stripping raw sensor streams while preserving rep-by-rep peak force, force scores, band stacks, TUT, notes, and heart-rate summaries.
 - **Automatic Auth0 Token Refresh:** Persists refreshed `access_token` and rotated `refresh_token` values in Upstash Redis.
 - **Built-in Single-User OAuth 2.1 + PKCE + Dynamic Client Registration:** Works out-of-the-box with Gemini Web App Connected Services (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`), plus direct `Authorization: Bearer <MCP_API_KEY>` support for CLI/curl.
-- **6 Analytics Tools:**
+- **7 Analytics Tools:**
   - `get_overview` — date range, frequency, Push/Pull counts, and per-exercise PRs
   - `list_workouts` — filter by date range and workout type
-  - `get_workout_details` — full rep-by-rep peak force, score, and duration breakdown
+  - `get_workout_details` — full rep-by-rep peak force, mean force, concentric/eccentric split, fullness, and duration breakdown
   - `get_exercise_trends` — progression, early-vs-recent comparison, band breakdown, and PRs
+  - `get_strength_index` — band-normalized, tempo-aware Strength Index using 40Hz rep-curve physics (separates full reps from X3 diminishing-range partials, tracks concentric/eccentric tempo and curve fullness)
   - `compare_periods` — side-by-side comparison of two date ranges
   - `sync_workouts` — manual immediate sync
 
