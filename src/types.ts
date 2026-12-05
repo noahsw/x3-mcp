@@ -1,0 +1,126 @@
+export type SyncTable = 'exerciseConfig' | 'workoutConfig' | 'workout' | 'exercise';
+
+export interface SyncHashes {
+  user?: string;
+  exerciseConfig?: string;
+  workoutConfig?: string;
+  workout?: string;
+  exercise?: string;
+}
+
+export interface SyncCursor {
+  date: string;
+  id: string;
+}
+
+export type SyncCursors = Partial<Record<SyncTable, SyncCursor>>;
+
+export interface SyncMeta {
+  hashes: SyncHashes;
+  cursors: SyncCursors;
+  lastCheckedAt?: string;
+  lastSyncedAt?: string;
+}
+
+export interface X3AuthTokens {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt: number; // unix epoch ms
+  updatedAt: string;
+}
+
+export interface ExerciseConfig {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface WorkoutConfig {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  exerciseConfigIds: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface HeartRateSummary {
+  avg: number;
+  min: number;
+  max: number;
+  samples: number;
+}
+
+export interface CompactWorkout {
+  id: string;
+  createdAt: string;
+  updatedAt: string;
+  date: string; // YYYY-MM-DD (UTC)
+  workoutConfigId: string;
+  workoutName?: string;
+  activeDurationSec: number;
+  totalDurationSec: number;
+  heartRate?: HeartRateSummary;
+  note: string;
+  exerciseIds: string[];
+  appVersion?: string;
+}
+
+export interface BandEntry {
+  band: string;
+  count: number;
+}
+
+export interface CompactRep {
+  rep: number; // 1-indexed
+  peakForce: number;
+  score: number;
+  durationSec: number;
+  apexIndex?: number;
+}
+
+export interface CompactExercise {
+  id: string;
+  workoutId: string;
+  exerciseConfigId: string;
+  exerciseName?: string;
+  createdAt: string;
+  updatedAt: string;
+  date: string; // YYYY-MM-DD (UTC)
+  bandType: string;
+  bands: BandEntry[];
+  bandLabel: string;
+  durationSec: number;
+  repCount: number;
+  recordedRepCount: number;
+  repCountOverride: number | null;
+  totalForceScore: number;
+  peakForce: number;
+  avgPeakForce: number;
+  avgRepDurationSec: number;
+  isInaccurate: boolean;
+  note: string;
+}
+
+export interface ExerciseRepsRecord {
+  id: string;
+  reps: CompactRep[];
+}
+
+export interface OAuthClientRecord {
+  clientId: string;
+  clientName: string;
+  redirectUris: string[];
+  createdAt: string;
+}
+
+export interface OAuthCodeRecord {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  codeChallengeMethod: string;
+  scope: string;
+  expiresAt: number;
+}

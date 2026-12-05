@@ -1,0 +1,27 @@
+{
+  "name": "x3-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch scripts/dev.ts",
+    "typecheck": "tsc --noEmit",
+    "extract-tokens": "node scripts/extract-tokens.mjs",
+    "test:sync": "tsx scripts/test-sync.ts",
+    "test:mcp": "tsx scripts/test-mcp.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "@upstash/redis": "^1.35.0",
+    "@vercel/functions": "^3.9.0",
+    "hono": "^4.10.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@hono/node-server": "^1.19.0",
+    "@types/node": "^22.15.0",
+    "dotenv": "^16.5.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.0"
+  }
+}
