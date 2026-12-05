@@ -311,6 +311,8 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
       { startDate: '2026-02-01', endDate: '2026-02-28', label: 'Feb' }
     );
     assert.equal(cmp.exerciseDeltasBvsA[0].avgPeakForceDelta, 20);
+    assert.ok(cmp.periodB.byExercise['Chest Press'].avgEffectiveForce > 0);
+    assert.equal(typeof cmp.exerciseDeltasBvsA[0].avgEffectiveForceDelta, 'number');
 
     const ov = buildOverview(ds, '2026-02-12T20:00:00.000Z');
     assert.equal(ov.totalWorkouts, 3);

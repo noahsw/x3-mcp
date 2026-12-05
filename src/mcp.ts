@@ -7,6 +7,7 @@ import {
   buildOverview,
   buildStrengthIndex,
   comparePeriods,
+  computeEffectiveForce,
   filterByDateRange,
   loadDataset,
   normalizeQuery,
@@ -68,7 +69,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'List X3 Workouts',
       description:
-        'Lists X3 Force workouts with optional date range and workout type filters (e.g. "Push Day", "Pull Day"). Each workout includes duration, heart-rate summary, total force score, and a compact list of exercises performed with bands, reps, peak force, and total force score.',
+        'Lists X3 Force workouts with optional date range and workout type filters (e.g. "Push Day", "Pull Day"). Each workout includes duration, heart-rate summary, total force score, and every exercise performed with band, reps, fullReps, peakForce, cross-band effectiveForce (lbs-eq), and totalForceScore — ideal for frequency-vs-strength and monthly discipline analyses.',
       inputSchema: {
         startDate: z
           .string()
@@ -128,7 +129,10 @@ export function createX3McpServer(): McpServer {
               name: e.exerciseName,
               band: e.bandLabel,
               reps: e.repCount,
+              fullReps: e.fullRepCount ?? e.repCount,
+              partialReps: e.partialRepCount ?? 0,
               peakForce: e.peakForce,
+              effectiveForce: computeEffectiveForce(e).effectiveForce,
               totalForceScore: e.totalForceScore,
               durationSec: e.durationSec,
               isInaccurate: e.isInaccurate || undefined,

@@ -883,7 +883,15 @@ export function comparePeriods(
 
     const byExercise: Record<
       string,
-      { sets: number; avgPeakForce: number; maxPeakForce: number; avgTotalForceScore: number; avgReps: number }
+      {
+        sets: number;
+        avgPeakForce: number;
+        maxPeakForce: number;
+        avgEffectiveForce: number;
+        avgTotalForceScore: number;
+        avgReps: number;
+        avgFullReps: number;
+      }
     > = {};
 
     const grouped = new Map<string, HydratedExercise[]>();
@@ -894,15 +902,21 @@ export function comparePeriods(
     }
 
     for (const [name, list] of grouped.entries()) {
+      const efs = list.map((b) => computeEffectiveForce(b).effectiveForce);
       byExercise[name] = {
         sets: list.length,
         avgPeakForce: round(list.reduce((a, b) => a + b.peakForce, 0) / list.length, 1),
         maxPeakForce: Math.max(...list.map((b) => b.peakForce)),
+        avgEffectiveForce: round(efs.reduce((a, b) => a + b, 0) / efs.length, 1),
         avgTotalForceScore: round(
           list.reduce((a, b) => a + b.totalForceScore, 0) / list.length,
           2
         ),
         avgReps: round(list.reduce((a, b) => a + b.repCount, 0) / list.length, 1),
+        avgFullReps: round(
+          list.reduce((a, b) => a + (b.fullRepCount ?? b.repCount), 0) / list.length,
+          1
+        ),
       };
     }
 
@@ -956,6 +970,8 @@ export function comparePeriods(
         oldVal > 0 ? round(((newVal - oldVal) / oldVal) * 100, 1) : null;
       return {
         exercise: name,
+        avgEffectiveForceDelta: round(eb.avgEffectiveForce - ea.avgEffectiveForce, 1),
+        avgEffectiveForcePct: pct(ea.avgEffectiveForce, eb.avgEffectiveForce),
         avgPeakForceDelta: round(eb.avgPeakForce - ea.avgPeakForce, 1),
         avgPeakForcePct: pct(ea.avgPeakForce, eb.avgPeakForce),
         avgTotalForceScoreDelta: round(eb.avgTotalForceScore - ea.avgTotalForceScore, 2),
