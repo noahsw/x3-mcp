@@ -3,6 +3,7 @@ import { metric } from '@vercel/functions';
 import { z } from 'zod';
 import {
   buildExerciseTrends,
+  buildMuscleStrength,
   buildOverview,
   buildStrengthIndex,
   comparePeriods,
@@ -223,14 +224,21 @@ export function createX3McpServer(): McpServer {
   server.registerTool(
     'get_strength_index',
     {
-      title: 'Get Band-Normalized Strength Index',
+      title: 'Get Continuous Cross-Band Strength Index',
       description:
-        'Computes a band-normalized, tempo-aware X3 Strength Index using 40Hz per-rep force-curve physics (top5AvgPeakForce, full-rep meanForce, full vs. diminishing-range partial reps, concentric/eccentric tempo split, forceFullness control ratio, and tempo-shift detection). Pass a specific exercise (e.g. "Chest Press", "Deadlift") for full set-by-set scoring, or "all" for a compact summary across every lift.',
+        'Computes a continuous, cross-band X3 Strength Index (effectiveForce in lbs-equivalent + rolling baseline index) that stays continuous across band upgrades and Original -> ParaForce switches, using 40Hz rep-curve physics (top5AvgPeakForce, fullRepAvgMeanForce, full vs. partial reps, concentric/eccentric tempo split, and forceFullness). Compares recent sets against a rolling lookback window (default 90 days; pass 180 for 6 months) so technique changes naturally recalibrate.',
       inputSchema: {
         exercise: z
           .string()
           .min(1)
           .describe('Exercise name (e.g. "Chest Press", "Deadlift") or "all" for every exercise'),
+        baselineWindowDays: z
+          .number()
+          .int()
+          .min(14)
+          .max(365)
+          .default(90)
+          .describe('Rolling baseline lookback window in days (default 90 = 3 months; e.g. 180 = 6 months)'),
         bandFilter: z
           .string()
           .optional()
@@ -255,16 +263,64 @@ export function createX3McpServer(): McpServer {
           .describe('Include sets flagged inaccurate by the X3 Force bar'),
       },
     },
-    async ({ exercise, bandFilter, startDate, endDate, excludeNotedSets, includeInaccurate }) =>
+    async ({
+      exercise,
+      baselineWindowDays,
+      bandFilter,
+      startDate,
+      endDate,
+      excludeNotedSets,
+      includeInaccurate,
+    }) =>
       runTool('get_strength_index', async () => {
         const freshness = await ensureFreshData();
         const dataset = await loadDataset();
         return {
           ...buildStrengthIndex(dataset, {
             exercise,
+            baselineWindowDays,
             bandFilter,
             startDate,
             endDate,
+            excludeNotedSets,
+            includeInaccurate,
+          }),
+          syncStatus: freshness,
+        };
+      })
+  );
+
+  server.registerTool(
+    'get_muscle_strength',
+    {
+      title: 'Get Fitbod-Style Muscle & Overall Strength Score',
+      description:
+        'Rolls continuous cross-band exercise strength scores (vs. a rolling 90-day or 180-day baseline) into 8 muscle groups (Chest, Triceps, Shoulders, Back, Biceps, Quads, Posterior Chain, Calves — excluding Front Squat), Push / Pull / Legs category scores, an Overall X3 Strength Score, and Split Squat Left vs. Right symmetry.',
+      inputSchema: {
+        baselineWindowDays: z
+          .number()
+          .int()
+          .min(14)
+          .max(365)
+          .default(90)
+          .describe('Rolling baseline window in days (default 90 = 3 months; e.g. 180 = 6 months)'),
+        excludeNotedSets: z
+          .boolean()
+          .default(true)
+          .describe('Exclude sets with exercise/workout notes (e.g. pain/injury tweaks) from scores (default true)'),
+        includeInaccurate: z
+          .boolean()
+          .default(false)
+          .describe('Include sets flagged inaccurate by the X3 Force bar'),
+      },
+    },
+    async ({ baselineWindowDays, excludeNotedSets, includeInaccurate }) =>
+      runTool('get_muscle_strength', async () => {
+        const freshness = await ensureFreshData();
+        const dataset = await loadDataset();
+        return {
+          ...buildMuscleStrength(dataset, {
+            baselineWindowDays,
             excludeNotedSets,
             includeInaccurate,
           }),

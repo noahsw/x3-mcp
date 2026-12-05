@@ -184,8 +184,9 @@ async function main() {
 
   const listRes = await mcpCall(1, 'tools/list');
   const toolNames = ((listRes.result as { tools: Array<{ name: string }> }).tools ?? []).map((t) => t.name);
-  assert.equal(toolNames.length, 7);
+  assert.equal(toolNames.length, 8);
   assert.ok(toolNames.includes('get_strength_index'));
+  assert.ok(toolNames.includes('get_muscle_strength'));
   console.log('[OK] MCP tools/list ->', toolNames);
 
   // Clean up ephemeral local-cache created by the offline test if no workout data exists

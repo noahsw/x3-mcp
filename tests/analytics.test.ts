@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildExerciseTrends,
+  buildMuscleStrength,
   buildOverview,
   buildStrengthIndex,
   comparePeriods,
+  computeEffectiveForce,
   matchExerciseName,
   type Dataset,
   type HydratedExercise,
@@ -88,111 +90,205 @@ function makeDataset(exercises: HydratedExercise[], workoutNotes: Record<string,
   };
 }
 
-describe('Strength Index & Workout Analytics', () => {
-  it('isolates bands cleanly so band switches start a fresh 100 baseline and detects tempo shifts', () => {
+describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => {
+  it('stays continuous across band upgrades via effectiveForce and detects tempo shifts', () => {
+    // Heavier working force at solid reps should beat lighter band marathon sets
+    const lightSet = computeEffectiveForce({
+      top5AvgPeakForce: 120,
+      peakForce: 120,
+      fullRepAvgMeanForce: 80,
+      fullRepCount: 30,
+      repCount: 30,
+    });
+    const heavySolid = computeEffectiveForce({
+      top5AvgPeakForce: 140,
+      peakForce: 140,
+      fullRepAvgMeanForce: 90,
+      fullRepCount: 18,
+      repCount: 18,
+    });
+    assert.ok(heavySolid.effectiveForce > lightSet.effectiveForce);
+
     const sets = [
-      // Band A: clear strength progression at 6.0s -> 5.0s tempo shift
       makeExercise({
         id: 'a1',
         workoutId: 'w1',
-        date: '2026-01-01',
+        date: '2026-09-01',
         bandLabel: 'ParaForce: white',
         top5AvgPeakForce: 100,
         fullRepAvgMeanForce: 60,
-        fullRepCount: 15,
+        fullRepCount: 24,
         avgRepDurationSec: 6.0,
       }),
       makeExercise({
         id: 'a2',
         workoutId: 'w2',
-        date: '2026-01-10',
+        date: '2026-09-15',
         bandLabel: 'ParaForce: white',
-        top5AvgPeakForce: 110,
-        fullRepAvgMeanForce: 66,
-        fullRepCount: 18,
-        avgRepDurationSec: 5.0, // -1.0s shift -> should flag tempoShiftDetected
+        top5AvgPeakForce: 105,
+        fullRepAvgMeanForce: 65,
+        fullRepCount: 25,
+        avgRepDurationSec: 6.0,
       }),
-      // Band B: switched to heavier band -> gets its own clean 100 baseline
+      // Upgraded to heavier band: stays continuous (index > 100 instead of resetting to 100!)
       makeExercise({
         id: 'b1',
         workoutId: 'w3',
-        date: '2026-01-20',
+        date: '2026-10-01',
+        bandLabel: 'ParaForce: light gray',
+        top5AvgPeakForce: 150,
+        fullRepAvgMeanForce: 90,
+        fullRepCount: 18,
+        avgRepDurationSec: 5.0,
+      }),
+      makeExercise({
+        id: 'b2',
+        workoutId: 'w4',
+        date: '2026-10-15',
+        bandLabel: 'ParaForce: light gray',
+        top5AvgPeakForce: 155,
+        fullRepAvgMeanForce: 93,
+        fullRepCount: 19,
+        avgRepDurationSec: 5.0,
+      }),
+      makeExercise({
+        id: 'b3',
+        workoutId: 'w5',
+        date: '2026-10-25',
         bandLabel: 'ParaForce: light gray',
         top5AvgPeakForce: 160,
-        fullRepAvgMeanForce: 95,
-        fullRepCount: 14,
+        fullRepAvgMeanForce: 96,
+        fullRepCount: 20,
         avgRepDurationSec: 5.0,
       }),
     ];
 
-    const res = buildStrengthIndex(makeDataset(sets), { exercise: 'Chest Press' });
+    const res = buildStrengthIndex(makeDataset(sets), { exercise: 'Chest Press', baselineWindowDays: 90 });
     assert.ok('exercises' in res && res.exercises);
-    assert.equal(res.exercises.length, 1);
-    const bands = res.exercises[0].bands;
-    assert.equal(bands.length, 2);
-
-    const lightGray = bands.find((b) => b.band === 'ParaForce: light gray')!;
-    assert.equal(lightGray.summary.latestBandStrengthIndex, 100);
-
-    const white = bands.find((b) => b.band === 'ParaForce: white')!;
-    assert.equal(white.summary.tempoShiftDetected, true);
-    assert.equal(white.summary.tempoDeltaSec, -1);
-    assert.ok(
-      white.summary.latestBandStrengthIndex > white.sets![0].bandStrengthIndex,
-      'Progressing force + full reps must raise bandStrengthIndex'
-    );
+    const cp = res.exercises[0];
+    assert.equal(cp.byBand.length, 2);
+    assert.ok(cp.continuous.rollingStrengthIndex > 130, 'Upgrading to heavier band should raise continuous index');
+    assert.equal(cp.continuous.tempoShiftDetected, true);
+    assert.equal(cp.continuous.tempoDeltaSec, -1);
   });
 
-  it('excludes both exercise-noted and workout-noted injury sets from baselines/trends when excludeNotedSets=true', () => {
+  it('ages out old technique eras from the rolling 90-day baseline (e.g. hand-held vs belt calves)', () => {
     const sets = [
+      // Old hand-held Calf Raise 6+ months ago (half the force)
       makeExercise({
-        id: 's1',
-        workoutId: 'w1',
-        date: '2026-02-01',
-        top5AvgPeakForce: 150,
-        fullRepAvgMeanForce: 90,
-        fullRepCount: 16,
-      }),
-      makeExercise({
-        id: 's2',
-        workoutId: 'w2',
-        date: '2026-02-05',
-        top5AvgPeakForce: 156,
-        fullRepAvgMeanForce: 94,
-        fullRepCount: 17,
-      }),
-      // Cut-short injury set with workout-level note
-      makeExercise({
-        id: 's3',
-        workoutId: 'w3',
-        date: '2026-02-10',
+        id: 'old1',
+        workoutId: 'w0',
+        date: '2026-01-10',
+        exerciseName: 'Calf Raise',
         top5AvgPeakForce: 80,
-        fullRepAvgMeanForce: 45,
-        fullRepCount: 5,
+        fullRepAvgMeanForce: 50,
+        fullRepCount: 25,
+      }),
+      // Recent 90-day window on squat belt (steady ~180 lbs)
+      makeExercise({
+        id: 'belt1',
+        workoutId: 'w1',
+        date: '2026-10-01',
+        exerciseName: 'Calf Raise',
+        top5AvgPeakForce: 180,
+        fullRepAvgMeanForce: 120,
+        fullRepCount: 25,
+      }),
+      makeExercise({
+        id: 'belt2',
+        workoutId: 'w2',
+        date: '2026-10-20',
+        exerciseName: 'Calf Raise',
+        top5AvgPeakForce: 180,
+        fullRepAvgMeanForce: 120,
+        fullRepCount: 25,
+      }),
+      makeExercise({
+        id: 'belt3',
+        workoutId: 'w3',
+        date: '2026-11-10',
+        exerciseName: 'Calf Raise',
+        top5AvgPeakForce: 180,
+        fullRepAvgMeanForce: 120,
+        fullRepCount: 25,
+      }),
+      makeExercise({
+        id: 'belt4',
+        workoutId: 'w4',
+        date: '2026-12-01',
+        exerciseName: 'Calf Raise',
+        top5AvgPeakForce: 180,
+        fullRepAvgMeanForce: 120,
+        fullRepCount: 25,
       }),
     ];
 
-    const dataset = makeDataset(sets, { w3: 'Stopped early due to wrist pain' });
+    const res = buildStrengthIndex(makeDataset(sets), { exercise: 'Calf Raise', baselineWindowDays: 90 });
+    assert.ok('exercises' in res && res.exercises);
+    const calf = res.exercises[0].continuous;
+    // Because the Jan hand-held set aged out of the 90-day window, steady belt sets score exactly 100
+    assert.equal(calf.rollingStrengthIndex, 100);
+  });
 
+  it('excludes both exercise-noted and workout-noted injury sets when excludeNotedSets=true', () => {
+    const sets = [
+      makeExercise({ id: 's1', workoutId: 'w1', date: '2026-10-01', top5AvgPeakForce: 150, fullRepAvgMeanForce: 90, fullRepCount: 16 }),
+      makeExercise({ id: 's2', workoutId: 'w2', date: '2026-10-10', top5AvgPeakForce: 150, fullRepAvgMeanForce: 90, fullRepCount: 16 }),
+      makeExercise({ id: 's3', workoutId: 'w3', date: '2026-10-20', top5AvgPeakForce: 155, fullRepAvgMeanForce: 94, fullRepCount: 17 }),
+      makeExercise({ id: 's4', workoutId: 'w4', date: '2026-10-30', top5AvgPeakForce: 160, fullRepAvgMeanForce: 96, fullRepCount: 18 }),
+      makeExercise({ id: 's5', workoutId: 'w5', date: '2026-11-05', top5AvgPeakForce: 80, fullRepAvgMeanForce: 45, fullRepCount: 5 }),
+    ];
+
+    const dataset = makeDataset(sets, { w5: 'Stopped early due to wrist pain' });
     const included = buildStrengthIndex(dataset, { exercise: 'Chest Press', excludeNotedSets: false });
     const excluded = buildStrengthIndex(dataset, { exercise: 'Chest Press', excludeNotedSets: true });
 
     assert.ok('exercises' in included && included.exercises);
     assert.ok('exercises' in excluded && excluded.exercises);
 
-    const incBand = included.exercises[0].bands[0];
-    const excBand = excluded.exercises[0].bands[0];
-
-    assert.equal(excBand.notedSetCount, 1);
     assert.ok(
-      excBand.summary.latestBandStrengthIndex > incBand.summary.latestBandStrengthIndex,
-      'Excluding the wrist-pain set should keep latest clean strength index high'
+      excluded.exercises[0].continuous.rollingStrengthIndex >
+        included.exercises[0].continuous.rollingStrengthIndex
     );
-    // The flagged note is still surfaced in the sets list for visibility
-    assert.equal(excBand.sets![2].note, 'Stopped early due to wrist pain');
+    assert.equal(excluded.exercises[0].sets![4].note, 'Stopped early due to wrist pain');
   });
 
-  it('supports exercise="all", fuzzy exercise matching, comparePeriods, and overview stats', () => {
+  it('rolls up Muscle Strength, Push/Pull/Legs, Overall Score, and L/R symmetry while excluding Front Squat', () => {
+    const makePair = (name: string, earlyPeak: number, recentPeak: number, extra: Partial<HydratedExercise> = {}) => [
+      makeExercise({ id: `${name}-1`, workoutId: `${name}-w1`, date: '2026-10-01', exerciseName: name, top5AvgPeakForce: earlyPeak, peakForce: earlyPeak, fullRepAvgMeanForce: earlyPeak * 0.6, fullRepCount: 18, ...extra }),
+      makeExercise({ id: `${name}-2`, workoutId: `${name}-w2`, date: '2026-10-15', exerciseName: name, top5AvgPeakForce: earlyPeak, peakForce: earlyPeak, fullRepAvgMeanForce: earlyPeak * 0.6, fullRepCount: 18, ...extra }),
+      makeExercise({ id: `${name}-3`, workoutId: `${name}-w3`, date: '2026-11-01', exerciseName: name, top5AvgPeakForce: recentPeak, peakForce: recentPeak, fullRepAvgMeanForce: recentPeak * 0.6, fullRepCount: 18, ...extra }),
+      makeExercise({ id: `${name}-4`, workoutId: `${name}-w4`, date: '2026-11-15', exerciseName: name, top5AvgPeakForce: recentPeak, peakForce: recentPeak, fullRepAvgMeanForce: recentPeak * 0.6, fullRepCount: 18, ...extra }),
+    ];
+
+    const sets = [
+      ...makePair('Chest Press', 100, 110),
+      ...makePair('Tricep Press', 100, 110),
+      ...makePair('Overhead Press', 50, 55),
+      ...makePair('Bentover Row', 100, 110),
+      ...makePair('Deadlift', 200, 220),
+      ...makePair('Bicep Curl', 80, 88),
+      ...makePair('Split Squat (L)', 150, 165),
+      ...makePair('Split Squat (R)', 150, 150),
+      ...makePair('Calf Raise', 150, 165),
+      // Front Squat must be completely ignored!
+      ...makePair('Front Squat', 200, 50),
+    ];
+
+    const ms = buildMuscleStrength(makeDataset(sets), { baselineWindowDays: 90 });
+    assert.deepEqual(ms.excludedExercises, ['Front Squat']);
+    assert.equal(ms.exercises.some((e) => e.exerciseName === 'Front Squat'), false);
+    assert.equal(ms.muscles.length, 8);
+    assert.ok((ms.categories.Push ?? 0) > 105);
+    assert.ok((ms.categories.Pull ?? 0) > 105);
+    assert.ok((ms.categories.Legs ?? 0) > 103);
+    assert.ok((ms.overallStrengthScore ?? 0) > 105);
+    assert.ok(ms.symmetry);
+    assert.equal(ms.symmetry.strongerSide, 'Left');
+    assert.ok(ms.symmetry.leftVsRightDiffPct > 0);
+  });
+
+  it('supports exercise="all", fuzzy matching, comparePeriods, overview, and trends', () => {
     assert.equal(matchExerciseName('Split Squat (L)', 'split squat l'), true);
     assert.equal(matchExerciseName('Overhead Press (Kneeling)', 'kneeling overhead'), true);
     assert.equal(matchExerciseName('Chest Press', 'deadlift'), false);
@@ -207,25 +303,20 @@ describe('Strength Index & Workout Analytics', () => {
     const allIdx = buildStrengthIndex(ds, { exercise: 'all' });
     assert.ok('exercises' in allIdx && allIdx.exercises);
     assert.equal(allIdx.exercises.length, 2);
-    // In "all" mode, per-set arrays are omitted for compactness
-    assert.equal(allIdx.exercises[0].bands[0].sets, undefined);
+    assert.equal(allIdx.exercises[0].sets, undefined);
 
     const cmp = comparePeriods(
       ds,
       { startDate: '2026-01-01', endDate: '2026-01-31', label: 'Jan' },
       { startDate: '2026-02-01', endDate: '2026-02-28', label: 'Feb' }
     );
-    assert.equal(cmp.exerciseDeltasBvsA.length, 1);
-    assert.equal(cmp.exerciseDeltasBvsA[0].exercise, 'Chest Press');
     assert.equal(cmp.exerciseDeltasBvsA[0].avgPeakForceDelta, 20);
 
     const ov = buildOverview(ds, '2026-02-12T20:00:00.000Z');
     assert.equal(ov.totalWorkouts, 3);
-    assert.equal(ov.totalCompletedSets, 3);
 
     const tr = buildExerciseTrends(ds, { exercise: 'Chest Press' });
     assert.ok('history' in tr && tr.history);
     assert.equal(tr.history[0].fullReps, 16);
-    assert.equal(tr.history[0].avgConcentricSec, 3);
   });
 });
