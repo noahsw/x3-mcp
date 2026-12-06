@@ -135,8 +135,8 @@ Computed per exercise from your latest up-to-3 sets on the current band:
   - **No-downgrade guard:** Prevents a corrupt `0`-rep cloud payload from overwriting an existing cached exercise with recorded reps.
 - **Security Hardening (`src/oauth.ts`, `src/store.ts`, `server.ts`):**
   - Built-in single-user **OAuth 2.1 + PKCE S256 + Dynamic Client Registration** (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`), plus direct `Authorization: Bearer <MCP_API_KEY>` support.
-  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id`/`https://` redirect URI validation, atomic single-use auth codes & refresh token rotation (a replayed refresh token is rejected without revoking the rest of the session), IP-based Redis rate limiting, and optional `MCP_DISABLE_DCR=true` to freeze client registration once connected.
-  - Upstream X3 Auth0 tokens (`x3:auth`) are encrypted at rest in Redis with **AES-256-GCM** (HKDF key derived from `MCP_API_KEY`) and auto-refresh on demand whenever the 30-day access token nears expiry.
+  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id`/`https://` redirect URI validation, atomic single-use auth codes & refresh token rotation (a replayed refresh token is rejected without revoking the rest of the session), IP-based Redis rate limiting, optional `MCP_DISABLE_DCR=true` to freeze client registration once connected, and `npm run revoke-tokens` to revoke every issued OAuth token at once (see [Revoking Access & Rotating Keys](#revoking-access--rotating-keys)).
+  - Upstream X3 Auth0 tokens (`x3:auth`) are encrypted at rest in Redis with **AES-256-GCM** (HKDF key derived from a dedicated `X3_TOKEN_ENCRYPTION_KEY`, independent of `MCP_API_KEY`) and auto-refresh on demand whenever the 30-day access token nears expiry.
   - All Redis keys are namespaced under `x3:*`, so this server can safely share a free Upstash Redis database alongside other personal MCP servers.
 
 ---
@@ -161,7 +161,7 @@ X3 Force does not publish a public developer API, so you pull your initial Auth0
 
 ```bash
 npm run typecheck        # TypeScript strict check
-npm test                 # 34 unit tests (physics, analytics, baseline centering, security, sync safety, concurrency)
+npm test                 # 38 unit tests (physics, analytics, baseline centering, security, sync safety, concurrency, key rotation)
 npm run test:sync        # syncs full workout history into .local-cache (or Upstash if configured)
 npm run test:mcp         # end-to-end OAuth 2.1 + PKCE + MCP smoke test
 npm run dev              # runs local server on http://localhost:3456
@@ -188,6 +188,7 @@ npm run dev              # runs local server on http://localhost:3456
    npx vercel env add X3_ACCESS_TOKEN production --sensitive
    npx vercel env add X3_REFRESH_TOKEN production --sensitive
    npx vercel env add MCP_API_KEY production --sensitive
+   npx vercel env add X3_TOKEN_ENCRYPTION_KEY production --sensitive
    npx vercel env add MCP_PASSPHRASE production --sensitive
    npx vercel env add USER_TIMEZONE production   # e.g. America/New_York (default: America/Los_Angeles)
    ```
@@ -205,7 +206,26 @@ npm run dev              # runs local server on http://localhost:3456
    - *(Optional)* Once connected, set `MCP_DISABLE_DCR=true` in Vercel Production env vars to lock down `/oauth/register`.
    - *(Optional)* Connect GitHub auto-deploys with `npx vercel git connect`.
 
-### 4. Optional Customizations
+### 4. Revoking Access & Rotating Keys
+
+Three secrets, each with one job, so you can revoke one without breaking the others:
+
+| Secret | Protects | To revoke / rotate |
+|---|---|---|
+| OAuth tokens (Gemini etc.) | MCP access via the passphrase flow | `npm run revoke-tokens` (no redeploy) |
+| `MCP_API_KEY` | Static `Bearer` access + OAuth token signing | Set a new value and redeploy (also revokes all OAuth tokens) |
+| `X3_TOKEN_ENCRYPTION_KEY` | X3 Auth0 tokens stored in Redis | **Don't rotate it.** If it changes, the stored X3 tokens can't be read and you must re-capture them |
+
+- **Revoke every connected client** (lost device, leaked token, suspicious activity):
+  ```bash
+  npx vercel env pull .env.local --yes
+  npm run revoke-tokens
+  ```
+  Every issued OAuth access and refresh token stops working immediately; reconnect in Gemini with your `MCP_PASSPHRASE`. Changing `MCP_PASSPHRASE` alone does **not** revoke existing tokens, so run this too if the passphrase leaked.
+- **Rotate `MCP_API_KEY`** if the API key itself leaked. This is safe because the X3 tokens no longer depend on it.
+- **Upgrading an existing deployment:** add `X3_TOKEN_ENCRYPTION_KEY` (any random 32-byte hex, e.g. `openssl rand -hex 32`) and redeploy **before** rotating `MCP_API_KEY`. The first tool call after the redeploy re-encrypts the stored X3 tokens under the new key, and only after that is rotating `MCP_API_KEY` safe. If the stored tokens ever can't be decrypted, the server stops with an explicit error rather than silently falling back to the (likely stale) `X3_REFRESH_TOKEN` env var.
+
+### 5. Optional Customizations
 
 - **Timezone:** Set `USER_TIMEZONE` (any IANA zone like `America/Chicago`, `Europe/London`).
 - **Muscle Mapping:** Edit `X3_MUSCLE_MAP` in `src/analytics.ts` to adjust muscle weights or include Front Squat.
