@@ -335,6 +335,8 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
 
   it('supports exercise="all", fuzzy matching, comparePeriods, overview, and trends', () => {
     assert.equal(matchExerciseName('Split Squat (L)', 'split squat l'), true);
+    assert.equal(matchExerciseName('Split Squat (R)', 'split squat l'), false);
+    assert.equal(matchExerciseName('Split Squat (L)', 'split squat r'), false);
     assert.equal(matchExerciseName('Overhead Press (Kneeling)', 'kneeling overhead'), true);
     assert.equal(matchExerciseName('Chest Press', 'deadlift'), false);
 

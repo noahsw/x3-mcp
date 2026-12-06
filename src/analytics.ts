@@ -125,9 +125,10 @@ export function matchExerciseName(exerciseName: string, query: string): boolean 
   const normName = normalizeQuery(exerciseName);
   const normQuery = normalizeQuery(query);
   if (!normQuery) return true;
-  if (normName === normQuery || normName.includes(normQuery)) return true;
+  if (normName === normQuery) return true;
+  const nameWords = normName.split(' ').filter(Boolean);
   const queryWords = normQuery.split(' ').filter(Boolean);
-  return queryWords.every((w) => normName.includes(w));
+  return queryWords.every((w) => (w.length === 1 ? nameWords.includes(w) : normName.includes(w)));
 }
 
 export function filterByDateRange<T extends { date: string }>(
