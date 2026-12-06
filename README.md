@@ -72,6 +72,7 @@ Instead of a raw average of your last few workouts (where one tired day drags do
    - Applies the **exact same best-3-of-6 trimmed handicap** to **every run of 6 consecutive sets** in the baseline window and averages those scores, so steady-state stays centered at **`100.0`** (`> 100` = genuinely stronger than your prior 3-month capability).
    - **Why a sliding average instead of one best-3 over the whole window?** At 2–3 sessions per lift per week, a 90-day window holds ~30 sets. The best 3 of 30 is a much higher bar than the best 3 of your last 6, so the index would read ~97 (or ~95 with noisier sets) even when nothing changed, and a real +10% gain over 3 months would show as ~100. Averaging equal-size 6-set windows makes the baseline the expected value of the current estimator while still using every set in the window.
    - In `get_strength_index` set-by-set output, each set's `rollingStrengthIndex` is the index **as it stood right after that set** (the last point equals the headline value), so you can chart how your index evolved.
+   - **Was today an off day? (`vsTypicalSet`):** The trend index deliberately ignores single off days, so each set also gets `vsTypicalSet` = that set's `effectiveForce` ÷ `typicalEffectiveForce` × 100, where `typicalEffectiveForce` is the **median** `effectiveForce` of the sets *before* it over the same lookback as the baseline. `~100` = a normal day, `95` = 5% below usual, `103` = a strong day. The set never counts toward its own reference, the median keeps one glitch or sick day from shifting "normal", and both fields are `null` until there are at least 3 prior sets.
    - **Why rolling instead of Day 1?** If you change how you perform a lift (e.g., switching from hand-held calf raises to a squat belt, changing tricep press grip/angle, or adding deadlift straps), older mechanics naturally age out instead of distorting your score forever.
 3. **Exercise Notes vs. Workout Notes:**
    - Because the trimmed handicap already filters out off-days automatically, `excludeNotedSets` defaults to **`false`**.
@@ -161,7 +162,7 @@ X3 Force does not publish a public developer API, so you pull your initial Auth0
 
 ```bash
 npm run typecheck        # TypeScript strict check
-npm test                 # 38 unit tests (physics, analytics, baseline centering, security, sync safety, concurrency, key rotation)
+npm test                 # 42 unit tests (physics, analytics, baseline centering, security, sync safety, concurrency, key rotation)
 npm run test:sync        # syncs full workout history into .local-cache (or Upstash if configured)
 npm run test:mcp         # end-to-end OAuth 2.1 + PKCE + MCP smoke test
 npm run dev              # runs local server on http://localhost:3456

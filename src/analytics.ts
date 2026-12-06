@@ -526,6 +526,8 @@ export function computeTrimmedHandicap<T extends { effectiveForce: number }>(
 export const HANDICAP_WINDOW_SETS = 6;
 export const HANDICAP_KEEP_SETS = 3;
 export const HANDICAP_SPIKE_THRESHOLD = 1.15;
+/** Minimum prior sets before a per-set vsTypicalSet comparison is reported. */
+export const MIN_TYPICAL_SET_BASIS = 3;
 
 export interface SlidingHandicapResult<T extends { effectiveForce: number }> {
   score: number;
@@ -705,6 +707,20 @@ function evaluateContinuousExercise(
     };
   };
 
+  // "Typical set" reference for one set: median effectiveForce of the usable sets strictly
+  // before it, over the same lookback as the baseline (baselineWindowDays, backfilled to at
+  // least 6 prior sets within maxBackfillMs). Excluding the set itself means an off day can't
+  // drag down its own reference; the median keeps one glitch or sick day from moving "normal".
+  // Null with fewer than 3 prior sets, where a median is too noisy to mean anything.
+  const typicalBefore = (ts: number): number | null => {
+    const prior = usable.filter((p) => p.ts < ts && ts - p.ts <= maxBackfillMs);
+    const inWindow = prior.filter((p) => ts - p.ts <= windowMs);
+    const pool =
+      inWindow.length >= HANDICAP_WINDOW_SETS ? inWindow : prior.slice(-HANDICAP_WINDOW_SETS);
+    if (pool.length < MIN_TYPICAL_SET_BASIS) return null;
+    return median(pool.map((p) => p.effectiveForce), 1);
+  };
+
   // Per-set timeline: rollingStrengthIndex is the index as it stood right after each set,
   // computed exactly like the summary (so the final point equals the summary value).
   // Only built when requested; it is O(n^2) and discarded for "all"/muscle roll-ups.
@@ -712,10 +728,17 @@ function evaluateContinuousExercise(
     ? annotated.map((item) => {
         const pool = usable.filter((p) => p.ts <= item.ts);
         const rollingStrengthIndex = pool.length > 0 ? computeIndexAsOf(pool).rollingStrengthIndex : null;
+        const typicalEffectiveForce = typicalBefore(item.ts);
+        const vsTypicalSet =
+          typicalEffectiveForce !== null && typicalEffectiveForce > 0
+            ? round((item.effectiveForce / typicalEffectiveForce) * 100, 1)
+            : null;
         return {
           date: item.ex.date,
           workoutId: item.ex.workoutId,
           band: item.ex.bandLabel,
+          vsTypicalSet,
+          typicalEffectiveForce,
           rollingStrengthIndex,
           effectiveForce: item.effectiveForce,
           workingForce: item.workingForce,
@@ -935,6 +958,8 @@ export function buildStrengthIndex(
         'Cross-band force-capacity score: workingForce * (effectiveReps ^ 0.30), where workingForce = 0.40 * top5AvgPeakForce + 0.60 * fullRepAvgMeanForce and effectiveReps = fullReps + 0.35 * min(partialReps, 6). Smooth across band upgrades while giving capped credit for true X3 failure partials.',
       asymmetricTrimmedHandicap:
         'Golf-handicap + Olympic-trim estimator over the last 6 sets: drops #1 if >15% above #2 (unconfirmed spike), drops the bottom half (off-days), and averages the top 3. Baseline uses max(baselineWindowDays, at least 6 prior sets up to 2x window) and averages the same best-3-of-6 trimmed handicap over every run of 6 consecutive baseline sets, so unchanged strength centers on 100. Per-set rollingStrengthIndex in sets[] is the index as it stood right after that set.',
+      vsTypicalSet:
+        'Per set in sets[]: this set\'s effectiveForce / typicalEffectiveForce * 100, where typicalEffectiveForce is the median effectiveForce of the sets before it in the same baseline lookback. ~100 = a normal day, >100 = better than usual, <100 = an off day. Unlike rollingStrengthIndex (a trend that ignores single off days by design), this judges one workout. Null with fewer than 3 prior sets.',
       bandReadiness:
         'ready_to_step_up when >=2 of last 3 sets on the current band hit >=28 full reps; heavy_build when recent same-band avg fullReps <15; in_range otherwise.',
       noteHandling:

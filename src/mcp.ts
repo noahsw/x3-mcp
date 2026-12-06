@@ -235,7 +235,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'Get Asymmetric Trimmed Strength Handicap',
       description:
-        'Computes a continuous, cross-band X3 Strength Handicap (effectiveForce in lbs-equivalent + rolling baseline index) using an Asymmetric Trimmed Handicap over the last 6 sets (drops #1 if >15% above #2 as an unconfirmed spike/glitch, drops the bottom half of off-days, averages the top 3; the baseline averages that same best-3-of-6 over every 6-set run in the rolling window, so unchanged strength = 100). Stays continuous across band upgrades and Original -> ParaForce switches, and returns handicapBreakdown (kept, droppedHigh, droppedLow). Leave excludeNotedSets=false (default) so workout-level notes about one lift never discard healthy lifts from the same session.',
+        'Computes a continuous, cross-band X3 Strength Handicap (effectiveForce in lbs-equivalent + rolling baseline index) using an Asymmetric Trimmed Handicap over the last 6 sets (drops #1 if >15% above #2 as an unconfirmed spike/glitch, drops the bottom half of off-days, averages the top 3; the baseline averages that same best-3-of-6 over every 6-set run in the rolling window, so unchanged strength = 100). Stays continuous across band upgrades and Original -> ParaForce switches, and returns handicapBreakdown (kept, droppedHigh, droppedLow). For a single exercise, each set in sets[] also has vsTypicalSet (that set vs. the median of prior sets, 100 = a normal day) to judge whether one workout was an off day, separately from the rollingStrengthIndex trend. Leave excludeNotedSets=false (default) so workout-level notes about one lift never discard healthy lifts from the same session.',
       inputSchema: {
         exercise: z
           .string()

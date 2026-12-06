@@ -12,11 +12,16 @@ function rng(seed: number) {
  * ~3 sets/week of one lift for ~20 weeks. True strength grows by `growthPerSet`
  * per set; each set's force has +/- noise/2 uniform day-to-day variation.
  */
-function simulate(seed: number, noise: number, growthPerSet = 0): Dataset {
+function simulate(
+  seed: number,
+  noise: number,
+  growthPerSet = 0,
+  forceMultiplier: Record<number, number> = {}
+): Dataset {
   const rnd = rng(seed);
   const start = Date.parse('2026-06-01T17:00:00Z');
   const exercises = Array.from({ length: 60 }, (_, i) => {
-    const pk = 300 * (1 + growthPerSet * i) * (1 + (rnd() - 0.5) * noise);
+    const pk = 300 * (1 + growthPerSet * i) * (1 + (rnd() - 0.5) * noise) * (forceMultiplier[i] ?? 1);
     const createdAt = new Date(start + i * 2.33 * 86_400_000).toISOString();
     return {
       id: `e${i}`,
@@ -94,5 +99,47 @@ describe('Rolling baseline centering (symmetric best-3-of-6)', () => {
       r.kept.map((s) => s.effectiveForce),
       [103, 104, 105, 106]
     );
+  });
+});
+
+describe('Per-set vsTypicalSet (this set vs. the median of prior sets)', () => {
+  it('centers on 100 for unchanged strength', () => {
+    const vals = Array.from({ length: 100 }, (_, i) => indexFor(simulate(i * 7919 + 1, 0.12)).sets!)
+      .flat()
+      .map((s) => s.vsTypicalSet)
+      .filter((v): v is number => v !== null);
+    assert.ok(Math.abs(mean(vals) - 100) < 0.5, `mean vsTypicalSet ${mean(vals).toFixed(2)} should be ~100`);
+  });
+
+  it('reads an off day accurately without dragging down the next set\'s reference', () => {
+    // No noise, so every normal set has the same effectiveForce; set #40 is a 10%-down day.
+    const sets = indexFor(simulate(1, 0, 0, { 40: 0.9 })).sets!;
+    const normal = sets[39];
+    const offDay = sets[40];
+    const next = sets[41];
+    assert.equal(normal.vsTypicalSet, 100);
+    assert.equal(offDay.vsTypicalSet, 90);
+    assert.equal(offDay.typicalEffectiveForce, normal.effectiveForce);
+    assert.equal(next.typicalEffectiveForce, normal.effectiveForce, 'median ignores the single off day');
+    assert.equal(next.vsTypicalSet, 100);
+    // The trend index ignores the off day by design (it is trimmed from best 3 of 6).
+    assert.equal(offDay.rollingStrengthIndex, 100);
+  });
+
+  it('excludes the set itself from its own reference', () => {
+    // Sets #2 and #3 are both 30%-down days. For #3 the prior sets are [n, n, 0.7n] -> median n,
+    // so it reads 70. If #3 counted toward its own reference the median would be 0.85n (~82).
+    const sets = indexFor(simulate(1, 0, 0, { 2: 0.7, 3: 0.7 })).sets!;
+    assert.equal(sets[3].typicalEffectiveForce, sets[0].effectiveForce);
+    assert.equal(sets[3].vsTypicalSet, 70);
+  });
+
+  it('is null until there are at least 3 prior sets', () => {
+    const sets = indexFor(simulate(1, 0.12)).sets!;
+    assert.deepEqual(
+      sets.slice(0, 4).map((s) => s.vsTypicalSet === null),
+      [true, true, true, false]
+    );
+    assert.equal(sets[0].typicalEffectiveForce, null);
   });
 });
