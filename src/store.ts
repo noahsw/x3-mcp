@@ -178,6 +178,8 @@ export interface DataStore {
   consumeRefreshTokenJti(jti: string): Promise<boolean>;
 
   incrementRateLimit(bucket: string, windowSeconds: number): Promise<number>;
+  /** Current count in a rate-limit bucket without incrementing it (0 when absent or expired). */
+  getRateLimitCount(bucket: string): Promise<number>;
 
   /**
    * Best-effort mutual exclusion across concurrent serverless invocations.
@@ -210,6 +212,12 @@ export async function acquireLock(
 // Write ARGV[2] only if the key still holds exactly ARGV[1] (compare-and-set).
 const COMPARE_AND_SET_LUA =
   "if redis.call('get', KEYS[1]) == ARGV[1] then redis.call('set', KEYS[1], ARGV[2]) return 1 else return 0 end";
+
+// INCR and EXPIRE in one step: if the function died between two separate calls the counter
+// would never expire, which for a global lockout bucket means locked out forever. Also heals
+// any existing key that somehow lost its TTL.
+const INCR_WITH_TTL_LUA =
+  "local n = redis.call('INCR', KEYS[1]) if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end return n";
 
 const RELEASE_LOCK_LUA =
   "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
@@ -396,11 +404,11 @@ class UpstashStore implements DataStore {
 
   async incrementRateLimit(bucket: string, windowSeconds: number): Promise<number> {
     const key = `${KEYS.rateLimitPrefix}${bucket}`;
-    const count = await this.redis.incr(key);
-    if (count === 1) {
-      await this.redis.expire(key, windowSeconds);
-    }
-    return count;
+    return Number(await this.redis.eval(INCR_WITH_TTL_LUA, [key], [String(windowSeconds)]));
+  }
+
+  async getRateLimitCount(bucket: string): Promise<number> {
+    return Number((await this.redis.get(`${KEYS.rateLimitPrefix}${bucket}`)) ?? 0);
   }
 
   async tryAcquireLock(name: string, ttlMs: number): Promise<string | null> {
@@ -645,6 +653,11 @@ export class LocalFileStore implements DataStore {
     }
     entry.count += 1;
     return entry.count;
+  }
+
+  async getRateLimitCount(bucket: string): Promise<number> {
+    const entry = this.rateLimits.get(bucket);
+    return entry && Date.now() < entry.expiresAt ? entry.count : 0;
   }
 
   async tryAcquireLock(name: string, ttlMs: number): Promise<string | null> {

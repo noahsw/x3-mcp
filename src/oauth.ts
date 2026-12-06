@@ -11,6 +11,20 @@ const CSRF_COOKIE_NAME = 'x3_csrf';
 const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
 const SAFE_HOST_RE = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/;
 
+// Per-IP limits slow a single source; the global limits cap what any number of sources
+// (or a spoofed/rotating client IP) can do in total.
+const AUTHZ_IP_LIMIT = 10; // passphrase submissions per IP per window
+const AUTHZ_IP_WINDOW_SEC = 15 * 60;
+// Wrong passphrases from all sources combined before /oauth/authorize locks. While locked,
+// even the correct passphrase is refused, so the lock can't be used as a guessing oracle.
+// Already-issued tokens and the static MCP_API_KEY keep working during a lockout.
+export const AUTHZ_GLOBAL_FAILURE_LIMIT = 20;
+const AUTHZ_GLOBAL_FAILURE_WINDOW_SEC = 60 * 60;
+const AUTHZ_GLOBAL_FAILURE_BUCKET = 'authz-fail:global';
+const DCR_IP_LIMIT = 10;
+const DCR_GLOBAL_LIMIT = 50;
+const DCR_WINDOW_SEC = 60 * 60;
+
 function getSigningSecret(): string {
   const secret = process.env.MCP_API_KEY?.trim() || process.env.MCP_PASSPHRASE?.trim();
   if (!secret) {
@@ -27,9 +41,23 @@ function getExpectedPassphrase(): string {
   return pass;
 }
 
+/**
+ * Auth is on unless explicitly disabled. A deployment that is missing its secrets fails
+ * closed (every request is rejected) instead of serving workout data to anyone.
+ */
 export function isAuthEnabled(): boolean {
-  if (process.env.MCP_ALLOW_UNAUTHENTICATED === 'true') return false;
-  return Boolean(process.env.MCP_API_KEY?.trim() || process.env.MCP_PASSPHRASE?.trim() || process.env.VERCEL);
+  return process.env.MCP_ALLOW_UNAUTHENTICATED !== 'true';
+}
+
+let warnedAuthConfig = false;
+function warnOnAuthConfigOnce(): void {
+  if (warnedAuthConfig) return;
+  warnedAuthConfig = true;
+  if (!isAuthEnabled()) {
+    console.warn('[auth] MCP_ALLOW_UNAUTHENTICATED=true: /mcp is open to anyone who can reach this server.');
+  } else if (!process.env.MCP_API_KEY?.trim() && !process.env.MCP_PASSPHRASE?.trim()) {
+    console.error('[auth] Neither MCP_API_KEY nor MCP_PASSPHRASE is set: every /mcp request will be rejected.');
+  }
 }
 
 function timingSafeEqualStr(a: string, b: string): boolean {
@@ -39,10 +67,25 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return crypto.timingSafeEqual(aBuf, bBuf);
 }
 
-function getClientIp(c: Context): string {
-  const xff = c.req.header('x-forwarded-for');
-  if (xff) return xff.split(',')[0].trim();
-  return c.req.header('x-real-ip')?.trim() || 'unknown';
+/**
+ * The client address used for per-IP rate limits. Forwarding headers are client-controlled
+ * unless a proxy we trust rewrites them, so they're only read when one does:
+ * - On Vercel the edge overwrites X-Real-IP / X-Forwarded-For with the real client address.
+ * - Behind your own reverse proxy, set MCP_TRUST_PROXY=true; the last X-Forwarded-For entry
+ *   is the one that proxy appended (earlier entries may be forged).
+ * Otherwise the TCP peer address is used when the runtime exposes it (@hono/node-server).
+ * Unknown callers share one bucket, which is stricter, never looser.
+ */
+export function getClientIp(c: Context): string {
+  if (process.env.VERCEL) {
+    const ip = c.req.header('x-real-ip')?.trim() || c.req.header('x-forwarded-for')?.split(',')[0].trim();
+    if (ip) return ip;
+  } else if (process.env.MCP_TRUST_PROXY === 'true') {
+    const ip = c.req.header('x-forwarded-for')?.split(',').pop()?.trim();
+    if (ip) return ip;
+  }
+  const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+  return env?.incoming?.socket?.remoteAddress || 'unknown';
 }
 
 function isValidHttpsRedirectUri(raw: string): boolean {
@@ -99,6 +142,7 @@ function verifyToken(token: string, expectedType: 'access' | 'refresh'): SignedT
 }
 
 export async function verifyBearerHeader(authHeader: string | undefined): Promise<boolean> {
+  warnOnAuthConfigOnce();
   if (!isAuthEnabled()) return true;
   if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
   const token = authHeader.slice('Bearer '.length).trim();
@@ -291,8 +335,9 @@ export function registerOAuthRoutes(app: Hono): void {
     }
 
     const ip = getClientIp(c);
-    const hits = await getStore().incrementRateLimit(`dcr:${ip}`, 3600);
-    if (hits > 10) {
+    const ipHits = await getStore().incrementRateLimit(`dcr:${ip}`, DCR_WINDOW_SEC);
+    const globalHits = await getStore().incrementRateLimit('dcr:global', DCR_WINDOW_SEC);
+    if (ipHits > DCR_IP_LIMIT || globalHits > DCR_GLOBAL_LIMIT) {
       return c.json({ error: 'too_many_requests', error_description: 'Rate limit exceeded' }, 429);
     }
 
@@ -399,10 +444,10 @@ export function registerOAuthRoutes(app: Hono): void {
   app.post('/oauth/authorize', async (c) => {
     setHtmlSecurityHeaders(c);
 
-    // Rate-limit login attempts per IP (10 per 15 min)
+    // Rate-limit login attempts per IP
     const ip = getClientIp(c);
-    const hits = await getStore().incrementRateLimit(`authz:${ip}`, 900);
-    if (hits > 10) {
+    const hits = await getStore().incrementRateLimit(`authz:${ip}`, AUTHZ_IP_WINDOW_SEC);
+    if (hits > AUTHZ_IP_LIMIT) {
       return c.text('Too many authorization attempts. Please wait 15 minutes and try again.', 429);
     }
 
@@ -447,7 +492,19 @@ export function registerOAuthRoutes(app: Hono): void {
       return c.text('Server is missing MCP_PASSPHRASE / MCP_API_KEY configuration.', 500);
     }
 
+    // Global lockout, checked before the passphrase so a correct guess during a lockout
+    // is indistinguishable from a wrong one.
+    if ((await getStore().getRateLimitCount(AUTHZ_GLOBAL_FAILURE_BUCKET)) >= AUTHZ_GLOBAL_FAILURE_LIMIT) {
+      console.warn('[auth] /oauth/authorize locked: too many failed passphrase attempts');
+      return c.text(
+        'Authorization is temporarily locked after too many failed passphrase attempts. Try again in an hour. ' +
+          'Clients that are already connected are not affected.',
+        429
+      );
+    }
+
     if (!timingSafeEqualStr(passphrase, expected)) {
+      await getStore().incrementRateLimit(AUTHZ_GLOBAL_FAILURE_BUCKET, AUTHZ_GLOBAL_FAILURE_WINDOW_SEC);
       return c.html(
         renderAuthorizePage({
           clientId,
