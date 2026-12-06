@@ -1,71 +1,206 @@
 # x3-mcp
 
-A personal, remote [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for querying and analyzing your **X3 Force** workout history from Gemini (Web/Mobile App, CLI, or Antigravity), designed to stay comfortably within **Vercel Hobby** + **Upstash Redis Free** limits.
+A personal, remote [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that connects your **X3 Force** workout history to AI assistants (Gemini Web/Mobile App, Gemini CLI, Claude, Antigravity, etc.).
 
-## Features
+Built with **Hono** + **Upstash Redis** to run completely free within **Vercel Hobby** and **Upstash Free** limits—with 40 Hz force-curve physics, cross-band strength scoring, Fitbod-style muscle group roll-ups, OAuth 2.1 authentication, and non-destructive cloud sync.
 
-- **Incremental X3 Force Cloud Sync (`sync.jbcapp.com`):** Checks table hashes via `/get-hashes-v2` (~100ms) and cursor-paginates only new changes via `/get-changes`, stripping raw sensor streams while preserving rep-by-rep peak force, force scores, band stacks, TUT, notes, and heart-rate summaries.
-- **Automatic Auth0 Token Refresh:** Persists refreshed `access_token` and rotated `refresh_token` values in Upstash Redis.
-- **Built-in Single-User OAuth 2.1 + PKCE + Dynamic Client Registration:** Works out-of-the-box with Gemini Web App Connected Services (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`), plus direct `Authorization: Bearer <MCP_API_KEY>` support for CLI/curl.
-- **8 Analytics Tools:**
-  - `get_overview` — date range, frequency, Push/Pull counts, and per-exercise PRs
-  - `list_workouts` — filter by date range and workout type (includes per-exercise `effectiveForce`, `effectiveReps`, and exercise-level notes)
-  - `get_workout_details` — full rep-by-rep peak force, mean force, concentric/eccentric split, fullness, and duration breakdown
-  - `get_exercise_trends` — progression, early-vs-recent comparison, band breakdown, and PRs
-  - `get_strength_index` — continuous cross-band Asymmetric Trimmed Strength Handicap (best 3 of last 6 sets vs. max(90d, 6 prior sets) baseline) with capped partial-rep credit (`effectiveReps`), `bandReadiness` step-up status, 40Hz rep-curve physics, and notes in `handicapBreakdown`
-  - `get_muscle_strength` — Fitbod-style roll-up of trimmed handicap scores into 8 muscle groups (excluding Front Squat), Push / Pull / Legs category scores, Overall X3 Strength Score, and Split Squat L/R symmetry
-  - `compare_periods` — side-by-side comparison of two date ranges with median & per-band median `effectiveForce`
-  - `sync_workouts` — manual immediate sync
+---
 
-## Local Testing
+## MCP Tools at a Glance
 
-```bash
-npm install
-npm run extract-tokens   # reads captures/*.har -> .env.local (gitignored)
-npm run test:sync        # syncs full workout history into local cache (or Upstash if configured)
-npm run test:mcp         # tests OAuth 2.1 + PKCE + all MCP tools
-npm run dev              # runs locally on http://localhost:3456
+| Tool | Best For | What It Returns |
+|---|---|---|
+| `get_overview` | Big-picture summary | Date range, total workouts, weekly frequency, Push/Pull counts, and per-exercise PRs |
+| `get_muscle_strength` | Fitbod-style scorecard | **Overall X3 Strength Score**, **Push / Pull / Legs**, **8 muscle groups**, **Split Squat L vs. R symmetry**, and per-lift `bandReadiness` |
+| `get_strength_index` | Lift-by-lift deep dive | Chronological set-by-set `effectiveForce`, rolling Strength Handicap, `handicapBreakdown` (`kept` / `droppedHigh` / `droppedLow`), tempo split, curve fullness, and `byBand` breakdown |
+| `list_workouts` | Daily coaching & frequency analysis | Workouts filtered by date/type, including per-exercise `effectiveForce`, `effectiveReps`, `fullReps`, `partialReps`, and exercise-level notes |
+| `get_workout_details` | Rep-by-rep fatigue inspection | Full rep-by-rep `peakForce`, `meanForce`, `concentricSec`, `eccentricSec`, `forceFullness`, `timeAbove80PctPeakSec`, and `isFullRep` for one workout |
+| `get_exercise_trends` | Historical lift trends | PRs, early-vs-recent averages, band breakdown, and full set history |
+| `compare_periods` | Month-to-month / block comparisons | Side-by-side frequency, volume, and **median + per-band median** `effectiveForce` deltas across two date ranges |
+| `sync_workouts` | Manual refresh | Forces an immediate incremental sync with the X3 Force cloud (normally runs automatically every 2 minutes) |
+
+---
+
+## How the Strength Scoring & Physics Work
+
+Measuring real strength gains on resistance bands is tricky: you switch bands (or stack bands), switch between Original and ParaForce bands, change rep cadence (e.g., 3s/3s vs. 2.5s/2.5s), push into X3 diminishing-range partial reps, and occasionally change exercise mechanics (like adding a squat belt or wrist straps).
+
+Because the **X3 Force bar records actual load-cell force (`lbs`) at ~40 Hz**, `x3-mcp` extracts compact physics metrics from every rep during sync (then discards the giant raw sensor arrays so Redis stays tiny) and builds a transparent, band-continuous strength model.
+
+### 1. 40 Hz Rep-Curve Physics (Extracted per Rep & Set)
+
+For every set, `x3-mcp` computes:
+
+- **`top5AvgPeakForce`**: Average peak force (`lbs`) of your 5 strongest reps in the set. Immune to both a single-rep sensor spike *and* lower-force end-of-set partial reps.
+- **Full Reps vs. Diminishing-Range Partials (`fullReps` / `partialReps`)**: Any rep reaching **≥ 85% of `top5AvgPeakForce`** counts as a **full rep** (`isFullRep: true`); lower-force reps at the end of a set are tracked separately as **partial reps**. This prevents grinding out extra X3 failure partials from dragging down your average force.
+- **`fullRepAvgMeanForce` (Tempo-Independent Force)**: Average `lbs` held across the entire 40 Hz curve of each full rep (literally *impulse ÷ rep duration*). Unlike `totalForceScore`, changing cadence from 3s/3s to 2.5s/2.5s does not artificially lower `meanForce`.
+- **Concentric vs. Eccentric Cadence (`avgConcentricSec`, `avgEccentricSec`)**: Uses the bar's `apexIndex` (the exact sample where peak force occurs) relative to rep length to measure true up-phase vs. down-phase timing.
+- **Curve Control (`forceFullness` & `timeAbove80PctPeakSec`)**: `forceFullness = meanForce / peakForce` (0–1) and seconds spent ≥ 80% of peak force distinguish controlled muscular tension from brief ballistic lockout spikes.
+
+---
+
+### 2. Cross-Band Effective Force (`effectiveForce`)
+
+To compare workouts seamlessly across band upgrades and Original → ParaForce transitions without resetting your score to zero every time you change bands:
+
+```text
+workingForce   = 0.40 * top5AvgPeakForce + 0.60 * fullRepAvgMeanForce
+effectiveReps  = fullReps + 0.35 * min(partialReps, 6)
+effectiveForce = workingForce * (effectiveReps ** 0.30)
 ```
 
-## Deploying to Vercel (Hobby Free Tier)
+**Why each term is shaped this way:**
+- **`40% peak + 60% mean` (`workingForce`)**: Original bands spike sharply at lockout while ParaForce bands hold flatter tension through the rep. Weighting 60% toward whole-rep `meanForce` smooths out Original → ParaForce switches and reduces lockout-height jitter while still rewarding peak force.
+- **Capped partial-rep credit (`0.35 * min(partialReps, 6)`)**: Under the X3 protocol, pushing into diminishing-range partials at failure is real work—giving 0.35× credit capped at 6 partials rewards true failure sets (up to ~+4%) without letting sloppy half-rep marathons game the score.
+- **Sub-linear rep exponent (`effectiveReps ** 0.30`)**: Standard barbell 1RM formulas (like Epley) are linear and over-reward 35–40 rep sets on light bands, while flat exponents (like `0.12`) make stepping up a band look like an artificial +25–30% strength surge overnight. Empirically, `0.30` hits the sweet spot for X3's 12–40 rep range:
+  - Going from **20 → 25 full reps** on the same band is a clean **`+6.9%`** gain.
+  - Heavier bands still consistently outscore 35–40 rep light-band sets (zero inversions), without huge artificial jumps when upgrading bands.
 
-1. **Link & create the Vercel project:**
+---
+
+### 3. Asymmetric Trimmed "Strength Handicap" & Rolling Baseline
+
+Instead of a raw average of your last few workouts (where one tired day drags down your score, or one sensor glitch inflates it), `x3-mcp` uses a **golf-handicap + Olympic-trim** model:
+
+1. **Current Capability (Last 6 Sets):**
+   - Sort your last up-to-6 sets of an exercise from highest to lowest `effectiveForce`.
+   - **High-side anomaly guard ("prove it twice"):** If `#1` exceeds `#2` by **> 15%**, drop `#1` as an unconfirmed spike (e.g., load-cell glitch, mislogged band, or short band wrap). Once you hit a new level **twice**, it confirms automatically.
+   - **Low-side golf trim:** Drop the bottom half (tired days, poor sleep, deloads, minor tweaks) and average the remaining **top 3 sets**.
+   - Every response includes `handicapBreakdown` (`kept`, `droppedHigh`, `droppedLow`) so you can see exactly which sets counted.
+2. **Symmetric Rolling Baseline (`100` = Your Baseline):**
+   - Compares your current handicap against a **rolling lookback window** of **`max(baselineWindowDays, at least 6 prior sets)`** (default `90` days, configurable to e.g. `180` days; capped at `2×` window for backfill across lighter training months or travel).
+   - Uses the **exact same best-3-of-6 trimmed handicap** on the baseline window so steady-state stays centered at **`100.0`** (`> 100` = genuinely stronger than your prior 3-month capability).
+   - **Why rolling instead of Day 1?** If you change how you perform a lift (e.g., switching from hand-held calf raises to a squat belt, changing tricep press grip/angle, or adding deadlift straps), older mechanics naturally age out instead of distorting your score forever.
+3. **Exercise Notes vs. Workout Notes:**
+   - Because the trimmed handicap already filters out off-days automatically, `excludeNotedSets` defaults to **`false`**.
+   - Even when set to `true`, only sets with an **exercise-specific note** (`exerciseNote`) are excluded—never an entire workout—so a note about one injured lift never discards unrelated healthy lifts from the same session. Both `exerciseNote` and `workoutNote` are surfaced for context.
+
+---
+
+### 4. Fitbod-Style Muscle Groups & Overall Strength Score (`get_muscle_strength`)
+
+Each active lift's rolling Strength Index rolls up into 8 muscle groups → **Push / Pull / Legs** → one **Overall X3 Strength Score** (automatically renormalizing weights if an exercise has no logged sets):
+
+| Category | Muscle Group | Contributing Lifts & Weights |
+|---|---|---|
+| **Push** | **Chest** | Chest Press (100%) |
+| **Push** | **Triceps** | Tricep Press (70%), Chest Press (20%), Overhead Press (10%) |
+| **Push** | **Shoulders** | Overhead Press (75%), Chest Press (25%) |
+| **Pull** | **Back** | Bentover Row (65%), Deadlift (35%) |
+| **Pull** | **Biceps** | Bicep Curl (75%), Bentover Row (25%) |
+| **Legs** | **Quads** | Split Squat (L) (50%), Split Squat (R) (50%) *(Front Squat excluded by default)* |
+| **Legs** | **Posterior Chain** | Deadlift (70%), Split Squat (L) (15%), Split Squat (R) (15%) |
+| **Legs** | **Calves** | Calf Raise (100%) |
+
+- **Category Scores:** Average of the active muscle groups in Push, Pull, and Legs.
+- **Overall X3 Strength Score:** Average of Push, Pull, and Legs (`100` = rolling baseline).
+- **Split Squat Symmetry:** Compares current `effectiveForce` of `Split Squat (L)` vs. `Split Squat (R)` (`leftVsRightDiffPct` and `strongerSide`).
+
+*(Want to include Front Squat or customize weights? Edit `X3_MUSCLE_MAP` in `src/analytics.ts`.)*
+
+---
+
+### 5. Band Progression Readiness (`bandReadiness`)
+
+Computed per exercise from your latest up-to-3 sets on the current band:
+
+| Status | Rule | Meaning |
+|---|---|---|
+| `ready_to_step_up` | ≥ 2 of last 3 same-band sets hit **≥ 28 full reps** | Confirmed capacity—ready to move up or stack a band |
+| `in_range` | Recent same-band average is **15–27 full reps** (or only 1 set ≥ 28 so far) | Productive hypertrophy/strength zone |
+| `heavy_build` | Recent same-band average is **< 15 full reps** | Building capacity on a heavier band |
+
+---
+
+### 6. Period Comparisons & Local Timezone Dates
+
+- **`compare_periods` Medians:** Alongside averages, `compare_periods` computes **`medianEffectiveForce`** overall and **per exact band (`byBand`)**, so small-sample monthly comparisons (3–8 sets/month) aren't skewed by a single bad day or mid-month band upgrade.
+- **Local Timezone (`USER_TIMEZONE`):** Workout and exercise `date` values (`YYYY-MM-DD`) are formatted in `USER_TIMEZONE` (defaults to `America/Los_Angeles`, automatically handling DST). This ensures afternoon/evening workouts stay on the correct calendar day instead of rolling over to tomorrow in UTC—especially helpful if you cross-reference X3 sessions with WHOOP, Oura, or Apple Health.
+
+---
+
+## Security & Non-Destructive Sync Architecture
+
+- **Non-Destructive Cloud Sync (`src/x3-sync.ts`):**
+  - Strictly **merge-only** (`HSET` per record ID; never wipes Redis hashes).
+  - **10s HTTP timeout + graceful fallback:** If `sync.jbcapp.com` is down or hangs, queries immediately serve your cached Upstash Redis history.
+  - **Strict response validation:** Rejects `5xx`, empty `{}`, or malformed upstream payloads before touching Redis or sync cursors.
+  - **Mass-delete circuit breaker:** Automatically blocks delete tombstones if an upstream glitch attempts to delete **> 3 existing cached workouts** or **> 15 existing exercises** in one sync.
+  - **No-downgrade guard:** Prevents a corrupt `0`-rep cloud payload from overwriting an existing cached exercise with recorded reps.
+- **Security Hardening (`src/oauth.ts`, `src/store.ts`, `server.ts`):**
+  - Built-in single-user **OAuth 2.1 + PKCE S256 + Dynamic Client Registration** (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`), plus direct `Authorization: Bearer <MCP_API_KEY>` support.
+  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id`/`https://` redirect URI validation, single-use auth codes & refresh token rotation, IP-based Redis rate limiting, and optional `MCP_DISABLE_DCR=true` to freeze client registration once connected.
+  - Upstream X3 Auth0 tokens (`x3:auth`) are encrypted at rest in Redis with **AES-256-GCM** (HKDF key derived from `MCP_API_KEY`) and auto-refresh on demand whenever the 30-day access token nears expiry.
+  - All Redis keys are namespaced under `x3:*`, so this server can safely share a free Upstash Redis database alongside other personal MCP servers.
+
+---
+
+## Getting Started (For Any X3 Force User)
+
+### 1. Capture Your Initial X3 Force Auth0 Tokens
+
+X3 Force does not publish a public developer API, so you pull your initial Auth0 `access_token` and `refresh_token` once from your own login session:
+
+1. Install [Proxyman](https://proxyman.io) on macOS and enable SSL Proxying for your iPhone/Android device.
+2. Enable SSL Proxying on `auth.jaquishbiomedical.com`, then log out and back into the **X3 Force** app.
+3. Export the `auth.jaquishbiomedical.com` requests as a HAR file into `captures/` (gitignored).
+4. Extract tokens and generate local MCP secrets:
+   ```bash
+   npm install
+   npm run extract-tokens   # writes gitignored .env.local (mode 600)
+   ```
+5. Delete `captures/` as soon as you're done (the HAR contains your login password).
+
+### 2. Run Locally & Verify Tests
+
+```bash
+npm run typecheck        # TypeScript strict check
+npm test                 # 21 unit tests (physics, analytics, security, sync safety)
+npm run test:sync        # syncs full workout history into .local-cache (or Upstash if configured)
+npm run test:mcp         # end-to-end OAuth 2.1 + PKCE + MCP smoke test
+npm run dev              # runs local server on http://localhost:3456
+```
+
+### 3. Deploy to Vercel (Hobby Free Tier)
+
+1. **Link a Vercel project:**
    ```bash
    npx vercel login
    npx vercel link
    ```
 
-2. **Add Upstash Redis (Free tier via Vercel Marketplace):**
-   ```bash
-   npx vercel install upstash
-   ```
-   Choose the free plan and link it to this project. This automatically injects `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
+2. **Attach Upstash Redis (Free tier):**
+   - New store: `npx vercel install upstash`
+   - Or reuse an existing Upstash store (all keys are safely prefixed with `x3:`):
+     ```bash
+     npx vercel storage list
+     npx vercel storage connect <store-name> -e production --yes
+     ```
 
-3. **Set your environment variables on Vercel (Production):**
-   Copy the values from your local `.env.local` (or choose your own memorable `MCP_PASSPHRASE`):
+3. **Set environment variables on Vercel Production** (values generated in `.env.local`; set your own `USER_TIMEZONE` if not in Pacific time):
    ```bash
-   npx vercel env add X3_ACCESS_TOKEN production
-   npx vercel env add X3_REFRESH_TOKEN production
-   npx vercel env add MCP_API_KEY production
-   npx vercel env add MCP_PASSPHRASE production
+   npx vercel env add X3_ACCESS_TOKEN production --sensitive
+   npx vercel env add X3_REFRESH_TOKEN production --sensitive
+   npx vercel env add MCP_API_KEY production --sensitive
+   npx vercel env add MCP_PASSPHRASE production --sensitive
+   npx vercel env add USER_TIMEZONE production   # e.g. America/New_York (default: America/Los_Angeles)
    ```
 
-4. **Pre-seed Upstash Redis from your Mac (10-second initial backfill):**
-   ```bash
-   npx vercel env pull .env.local --yes
-   npm run test:sync
-   ```
-   *(After the initial backfill, every future workout syncs incrementally in <500ms directly on Vercel.)*
-
-5. **Deploy to production:**
+4. **Deploy to production:**
    ```bash
    npx vercel --prod
    ```
+   On the first query (or by calling `sync_workouts`), your full X3 Force workout history backfills into Upstash Redis in ~6–8 seconds. Every subsequent workout syncs incrementally in ~300–500ms.
 
-6. **Connect in Gemini Web App:**
-   - Open Gemini in your browser → **Settings / Customization → Connected Services → + Custom**.
-   - Enter your MCP URL: `https://<your-project>.vercel.app/mcp`
-   - When redirected to the **Connect X3 Force MCP** screen, enter your `MCP_PASSPHRASE` and click **Approve & Connect**.
+5. **Connect in Gemini Web App (or any Streamable HTTP MCP client):**
+   - In Gemini Web App: **Settings / Customization → Connected Services → + Custom**.
+   - Enter `https://<your-project>.vercel.app/mcp`.
+   - When the **Connect X3 Force MCP** approval page opens, enter your `MCP_PASSPHRASE` and click **Approve & Connect**.
+   - *(Optional)* Once connected, set `MCP_DISABLE_DCR=true` in Vercel Production env vars to lock down `/oauth/register`.
+   - *(Optional)* Connect GitHub auto-deploys with `npx vercel git connect`.
 
-7. **Clean up sensitive captures:**
-   Once deployed and verified, delete `captures/` so your Proxyman HAR files (which contain your login credentials) don't stay on disk.
+### 4. Optional Customizations
+
+- **Timezone:** Set `USER_TIMEZONE` (any IANA zone like `America/Chicago`, `Europe/London`).
+- **Muscle Mapping:** Edit `X3_MUSCLE_MAP` in `src/analytics.ts` to adjust muscle weights or include Front Squat.
+- **Swapped-Slot Data Fixes:** If you ever accidentally log two lifts under swapped exercise slots in the X3 app (e.g., Split Squat L and R), add the exercise ID pair to `SWAPPED_EXERCISE_PAIRS` in `src/analytics.ts`—corrections are applied at read time so they survive future resyncs.
