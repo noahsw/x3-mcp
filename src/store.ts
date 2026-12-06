@@ -26,8 +26,10 @@ const KEYS = {
   oauthClientPrefix: 'x3:oauth:client:',
   oauthCodePrefix: 'x3:oauth:code:',
   oauthRefreshPrefix: 'x3:oauth:rt:',
+  oauthRefreshFamilyRevokedPrefix: 'x3:oauth:rtfam_revoked:',
   oauthRevocationEpoch: 'x3:oauth:revocation_epoch',
   rateLimitPrefix: 'x3:rl:',
+  lockPrefix: 'x3:lock:',
 } as const;
 
 interface EncryptedBlob {
@@ -128,17 +130,49 @@ export interface DataStore {
   getOAuthClient(clientId: string): Promise<OAuthClientRecord | null>;
   setOAuthClient(record: OAuthClientRecord, ttlSeconds?: number): Promise<void>;
 
-  getOAuthCode(code: string): Promise<OAuthCodeRecord | null>;
   setOAuthCode(code: string, record: OAuthCodeRecord, ttlSeconds: number): Promise<void>;
-  deleteOAuthCode(code: string): Promise<void>;
+  /** Atomically fetches and deletes an auth code, so concurrent redemptions cannot both succeed. */
+  consumeOAuthCode(code: string): Promise<OAuthCodeRecord | null>;
 
   getRevocationEpoch(): Promise<number>;
-  hasRefreshTokenJti(jti: string): Promise<boolean>;
   setRefreshTokenJti(jti: string, ttlSeconds: number): Promise<void>;
-  deleteRefreshTokenJti(jti: string): Promise<void>;
+  /** Atomically deletes a refresh token jti; returns true only for the single caller that removed it. */
+  consumeRefreshTokenJti(jti: string): Promise<boolean>;
+  isRefreshFamilyRevoked(family: string): Promise<boolean>;
+  revokeRefreshFamily(family: string, ttlSeconds: number): Promise<void>;
 
   incrementRateLimit(bucket: string, windowSeconds: number): Promise<number>;
+
+  /**
+   * Best-effort mutual exclusion across concurrent serverless invocations.
+   * Returns an owner token when acquired, or null if another holder has it.
+   */
+  tryAcquireLock(name: string, ttlMs: number): Promise<string | null>;
+  /** Releases the lock only if `token` still owns it. */
+  releaseLock(name: string, token: string): Promise<void>;
 }
+
+/**
+ * Polls tryAcquireLock until acquired or waitMs elapses. Returns the owner token or null.
+ */
+export async function acquireLock(
+  store: DataStore,
+  name: string,
+  ttlMs: number,
+  waitMs = 0,
+  pollMs = 200
+): Promise<string | null> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const token = await store.tryAcquireLock(name, ttlMs);
+    if (token) return token;
+    if (Date.now() + pollMs > deadline) return null;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+const RELEASE_LOCK_LUA =
+  "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
 const DEFAULT_SYNC_META: SyncMeta = {
   hashes: {},
@@ -279,16 +313,12 @@ class UpstashStore implements DataStore {
     await this.redis.set(`${KEYS.oauthClientPrefix}${record.clientId}`, record, { ex: ttlSeconds });
   }
 
-  async getOAuthCode(code: string): Promise<OAuthCodeRecord | null> {
-    return (await this.redis.get<OAuthCodeRecord>(`${KEYS.oauthCodePrefix}${code}`)) ?? null;
-  }
-
   async setOAuthCode(code: string, record: OAuthCodeRecord, ttlSeconds: number): Promise<void> {
     await this.redis.set(`${KEYS.oauthCodePrefix}${code}`, record, { ex: ttlSeconds });
   }
 
-  async deleteOAuthCode(code: string): Promise<void> {
-    await this.redis.del(`${KEYS.oauthCodePrefix}${code}`);
+  async consumeOAuthCode(code: string): Promise<OAuthCodeRecord | null> {
+    return (await this.redis.getdel<OAuthCodeRecord>(`${KEYS.oauthCodePrefix}${code}`)) ?? null;
   }
 
   async getRevocationEpoch(): Promise<number> {
@@ -296,17 +326,20 @@ class UpstashStore implements DataStore {
     return typeof val === 'number' && Number.isFinite(val) ? val : 0;
   }
 
-  async hasRefreshTokenJti(jti: string): Promise<boolean> {
-    const val = await this.redis.get<unknown>(`${KEYS.oauthRefreshPrefix}${jti}`);
-    return val !== null && val !== undefined;
-  }
-
   async setRefreshTokenJti(jti: string, ttlSeconds: number): Promise<void> {
     await this.redis.set(`${KEYS.oauthRefreshPrefix}${jti}`, 1, { ex: ttlSeconds });
   }
 
-  async deleteRefreshTokenJti(jti: string): Promise<void> {
-    await this.redis.del(`${KEYS.oauthRefreshPrefix}${jti}`);
+  async consumeRefreshTokenJti(jti: string): Promise<boolean> {
+    return (await this.redis.del(`${KEYS.oauthRefreshPrefix}${jti}`)) === 1;
+  }
+
+  async isRefreshFamilyRevoked(family: string): Promise<boolean> {
+    return (await this.redis.exists(`${KEYS.oauthRefreshFamilyRevokedPrefix}${family}`)) === 1;
+  }
+
+  async revokeRefreshFamily(family: string, ttlSeconds: number): Promise<void> {
+    await this.redis.set(`${KEYS.oauthRefreshFamilyRevokedPrefix}${family}`, 1, { ex: ttlSeconds });
   }
 
   async incrementRateLimit(bucket: string, windowSeconds: number): Promise<number> {
@@ -316,6 +349,16 @@ class UpstashStore implements DataStore {
       await this.redis.expire(key, windowSeconds);
     }
     return count;
+  }
+
+  async tryAcquireLock(name: string, ttlMs: number): Promise<string | null> {
+    const token = crypto.randomBytes(16).toString('hex');
+    const ok = await this.redis.set(`${KEYS.lockPrefix}${name}`, token, { nx: true, px: ttlMs });
+    return ok === 'OK' ? token : null;
+  }
+
+  async releaseLock(name: string, token: string): Promise<void> {
+    await this.redis.eval(RELEASE_LOCK_LUA, [`${KEYS.lockPrefix}${name}`], [token]);
   }
 }
 
@@ -330,6 +373,7 @@ interface LocalFileDb {
   oauthClients: Record<string, OAuthClientRecord>;
   oauthCodes: Record<string, OAuthCodeRecord>;
   oauthRefreshJtis: Record<string, number>;
+  oauthRevokedFamilies: Record<string, number>;
   revocationEpoch: number;
 }
 
@@ -344,167 +388,207 @@ const EMPTY_LOCAL_DB: LocalFileDb = {
   oauthClients: {},
   oauthCodes: {},
   oauthRefreshJtis: {},
+  oauthRevokedFamilies: {},
   revocationEpoch: 0,
 };
 
+/**
+ * Single-process JSON file store for local development and tests.
+ *
+ * Every operation runs through an in-process queue so concurrent read-modify-write
+ * calls (e.g. the parallel exercise + reps upserts during sync) cannot interleave,
+ * and writes go to a temp file that is atomically renamed into place so a reader
+ * never observes a half-written file. A file that exists but fails to parse is an
+ * error rather than an empty database, so corruption can never be "repaired" by
+ * silently persisting an empty store over it. Not safe across multiple processes.
+ */
 export class LocalFileStore implements DataStore {
   readonly backend = 'local-file' as const;
   private filePath: string;
   private rateLimits = new Map<string, { count: number; expiresAt: number }>();
+  private locks = new Map<string, { token: string; expiresAt: number }>();
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(filePath?: string) {
     this.filePath = filePath ?? path.resolve(process.cwd(), '.local-cache', 'x3-store.json');
   }
 
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
   private async read(): Promise<LocalFileDb> {
+    let raw: string;
     try {
-      const raw = await fs.readFile(this.filePath, 'utf-8');
+      raw = await fs.readFile(this.filePath, 'utf-8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return structuredClone(EMPTY_LOCAL_DB);
+      throw err;
+    }
+    try {
       return { ...structuredClone(EMPTY_LOCAL_DB), ...JSON.parse(raw) } as LocalFileDb;
     } catch {
-      return structuredClone(EMPTY_LOCAL_DB);
+      throw new Error(
+        `Local store ${this.filePath} is corrupted (invalid JSON); refusing to overwrite it. Fix or delete the file.`
+      );
     }
   }
 
   private async write(db: LocalFileDb): Promise<void> {
     await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    await fs.writeFile(this.filePath, JSON.stringify(db, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    const tmp = `${this.filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(db, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    await fs.rename(tmp, this.filePath);
   }
 
-  async getAuthTokens() {
-    const db = await this.read();
-    const { tokens, wasPlaintext } = decryptTokens(db.auth);
-    if (tokens && wasPlaintext && deriveAuthEncryptionKey()) {
-      await this.setAuthTokens(tokens);
-    }
-    return tokens;
+  /** Reads the db; no write. */
+  private view<T>(fn: (db: LocalFileDb) => T): Promise<T> {
+    return this.exclusive(async () => fn(await this.read()));
+  }
+
+  /** Reads, mutates and writes the db as one serialized step. */
+  private mutate<T>(fn: (db: LocalFileDb) => T): Promise<T> {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const result = fn(db);
+      await this.write(db);
+      return result;
+    });
+  }
+
+  getAuthTokens() {
+    return this.exclusive(async () => {
+      const db = await this.read();
+      const { tokens, wasPlaintext } = decryptTokens(db.auth);
+      if (tokens && wasPlaintext && deriveAuthEncryptionKey()) {
+        db.auth = encryptTokens(tokens);
+        await this.write(db);
+      }
+      return tokens;
+    });
   }
   async setAuthTokens(tokens: X3AuthTokens) {
-    const db = await this.read();
-    db.auth = encryptTokens(tokens);
-    await this.write(db);
+    await this.mutate((db) => {
+      db.auth = encryptTokens(tokens);
+    });
   }
 
-  async getSyncMeta() {
-    return (await this.read()).syncMeta;
+  getSyncMeta() {
+    return this.view((db) => db.syncMeta);
   }
   async setSyncMeta(meta: SyncMeta) {
-    const db = await this.read();
-    db.syncMeta = meta;
-    await this.write(db);
+    await this.mutate((db) => {
+      db.syncMeta = meta;
+    });
   }
 
-  async getExerciseConfigs() {
-    return (await this.read()).exerciseConfigs;
+  getExerciseConfigs() {
+    return this.view((db) => db.exerciseConfigs);
   }
   async upsertExerciseConfigs(items: ExerciseConfig[], deletes: string[]) {
-    const db = await this.read();
-    for (const item of items) db.exerciseConfigs[item.id] = item;
-    for (const id of deletes) delete db.exerciseConfigs[id];
-    await this.write(db);
+    await this.mutate((db) => {
+      for (const item of items) db.exerciseConfigs[item.id] = item;
+      for (const id of deletes) delete db.exerciseConfigs[id];
+    });
   }
 
-  async getWorkoutConfigs() {
-    return (await this.read()).workoutConfigs;
+  getWorkoutConfigs() {
+    return this.view((db) => db.workoutConfigs);
   }
   async upsertWorkoutConfigs(items: WorkoutConfig[], deletes: string[]) {
-    const db = await this.read();
-    for (const item of items) db.workoutConfigs[item.id] = item;
-    for (const id of deletes) delete db.workoutConfigs[id];
-    await this.write(db);
+    await this.mutate((db) => {
+      for (const item of items) db.workoutConfigs[item.id] = item;
+      for (const id of deletes) delete db.workoutConfigs[id];
+    });
   }
 
-  async getWorkouts() {
-    return (await this.read()).workouts;
+  getWorkouts() {
+    return this.view((db) => db.workouts);
   }
   async upsertWorkouts(items: CompactWorkout[], deletes: string[]) {
-    const db = await this.read();
-    for (const item of items) db.workouts[item.id] = item;
-    for (const id of deletes) delete db.workouts[id];
-    await this.write(db);
+    await this.mutate((db) => {
+      for (const item of items) db.workouts[item.id] = item;
+      for (const id of deletes) delete db.workouts[id];
+    });
   }
 
-  async getExercises() {
-    return (await this.read()).exercises;
+  getExercises() {
+    return this.view((db) => db.exercises);
   }
   async upsertExercises(items: CompactExercise[], deletes: string[]) {
-    const db = await this.read();
-    for (const item of items) db.exercises[item.id] = item;
-    for (const id of deletes) delete db.exercises[id];
-    await this.write(db);
+    await this.mutate((db) => {
+      for (const item of items) db.exercises[item.id] = item;
+      for (const id of deletes) delete db.exercises[id];
+    });
   }
 
-  async getExerciseRepsByIds(ids: string[]) {
-    const db = await this.read();
-    const out: Record<string, CompactRep[]> = {};
-    for (const id of ids) {
-      if (db.exerciseReps[id]) out[id] = db.exerciseReps[id];
-    }
-    return out;
+  getExerciseRepsByIds(ids: string[]) {
+    return this.view((db) => {
+      const out: Record<string, CompactRep[]> = {};
+      for (const id of ids) {
+        if (db.exerciseReps[id]) out[id] = db.exerciseReps[id];
+      }
+      return out;
+    });
   }
   async upsertExerciseReps(items: ExerciseRepsRecord[], deletes: string[]) {
-    const db = await this.read();
-    for (const item of items) db.exerciseReps[item.id] = item.reps;
-    for (const id of deletes) delete db.exerciseReps[id];
-    await this.write(db);
+    await this.mutate((db) => {
+      for (const item of items) db.exerciseReps[item.id] = item.reps;
+      for (const id of deletes) delete db.exerciseReps[id];
+    });
   }
 
-  async getOAuthClient(clientId: string) {
-    return (await this.read()).oauthClients[clientId] ?? null;
+  getOAuthClient(clientId: string) {
+    return this.view((db) => db.oauthClients[clientId] ?? null);
   }
   async setOAuthClient(record: OAuthClientRecord) {
-    const db = await this.read();
-    db.oauthClients[record.clientId] = record;
-    await this.write(db);
+    await this.mutate((db) => {
+      db.oauthClients[record.clientId] = record;
+    });
   }
 
-  async getOAuthCode(code: string) {
-    const db = await this.read();
-    const rec = db.oauthCodes[code];
-    if (!rec) return null;
-    if (Date.now() > rec.expiresAt) {
-      delete db.oauthCodes[code];
-      await this.write(db);
-      return null;
-    }
-    return rec;
-  }
   async setOAuthCode(code: string, record: OAuthCodeRecord, _ttlSeconds: number) {
-    const db = await this.read();
-    db.oauthCodes[code] = record;
-    await this.write(db);
+    await this.mutate((db) => {
+      db.oauthCodes[code] = record;
+    });
   }
-  async deleteOAuthCode(code: string) {
-    const db = await this.read();
-    delete db.oauthCodes[code];
-    await this.write(db);
+  consumeOAuthCode(code: string) {
+    return this.mutate((db) => {
+      const rec = db.oauthCodes[code];
+      delete db.oauthCodes[code];
+      if (!rec || Date.now() > rec.expiresAt) return null;
+      return rec;
+    });
   }
 
-  async getRevocationEpoch() {
-    return (await this.read()).revocationEpoch ?? 0;
-  }
-
-  async hasRefreshTokenJti(jti: string) {
-    const db = await this.read();
-    const exp = db.oauthRefreshJtis[jti];
-    if (!exp) return false;
-    if (Date.now() > exp) {
-      delete db.oauthRefreshJtis[jti];
-      await this.write(db);
-      return false;
-    }
-    return true;
+  getRevocationEpoch() {
+    return this.view((db) => db.revocationEpoch ?? 0);
   }
 
   async setRefreshTokenJti(jti: string, ttlSeconds: number) {
-    const db = await this.read();
-    db.oauthRefreshJtis[jti] = Date.now() + ttlSeconds * 1000;
-    await this.write(db);
+    await this.mutate((db) => {
+      db.oauthRefreshJtis[jti] = Date.now() + ttlSeconds * 1000;
+    });
   }
-
-  async deleteRefreshTokenJti(jti: string) {
-    const db = await this.read();
-    delete db.oauthRefreshJtis[jti];
-    await this.write(db);
+  consumeRefreshTokenJti(jti: string) {
+    return this.mutate((db) => {
+      const exp = db.oauthRefreshJtis[jti];
+      delete db.oauthRefreshJtis[jti];
+      return Boolean(exp) && Date.now() <= exp;
+    });
+  }
+  isRefreshFamilyRevoked(family: string) {
+    return this.view((db) => {
+      const exp = db.oauthRevokedFamilies[family];
+      return Boolean(exp) && Date.now() <= exp;
+    });
+  }
+  async revokeRefreshFamily(family: string, ttlSeconds: number) {
+    await this.mutate((db) => {
+      db.oauthRevokedFamilies[family] = Date.now() + ttlSeconds * 1000;
+    });
   }
 
   async incrementRateLimit(bucket: string, windowSeconds: number): Promise<number> {
@@ -516,6 +600,19 @@ export class LocalFileStore implements DataStore {
     }
     entry.count += 1;
     return entry.count;
+  }
+
+  async tryAcquireLock(name: string, ttlMs: number): Promise<string | null> {
+    const now = Date.now();
+    const held = this.locks.get(name);
+    if (held && now < held.expiresAt) return null;
+    const token = crypto.randomBytes(16).toString('hex');
+    this.locks.set(name, { token, expiresAt: now + ttlMs });
+    return token;
+  }
+
+  async releaseLock(name: string, token: string): Promise<void> {
+    if (this.locks.get(name)?.token === token) this.locks.delete(name);
   }
 }
 
