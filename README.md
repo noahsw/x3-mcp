@@ -119,8 +119,12 @@ Computed per exercise from your latest up-to-3 sets on the current band:
 
 ---
 
-## Security & Non-Destructive Sync Architecture
+## Security, Respectful API Usage & Non-Destructive Sync
 
+- **Respectful, Minimal-Load X3 API Usage:**
+  - **Strictly read-only & single-user:** Uses your own authenticated session to read only your own workout history (`/get-hashes-v2` and `/get-changes`)—it never writes, mutates, or deletes anything on X3's servers, and is designed as a personal instance (not a multi-user scraper or shared service).
+  - **Hash-first caching with cooldown:** Checks a tiny (~400-byte) `/get-hashes-v2` fingerprint at most once every **2 minutes** (`AUTO_CHECK_COOLDOWN_MS`), and **only on-demand** when you ask a question—no background polling loops. If hashes haven't changed, **zero** workout data is fetched and all queries run directly against your Upstash Redis cache.
+  - **Incremental cursor sync, strictly sequential:** After a one-time initial backfill (~10–15 sequential pages), syncing a newly completed workout only pulls the 1–2 delta records since your saved cursor—essentially the same minimal footprint as opening the X3 Force app on your phone. Requests are strictly sequential (never parallel fan-out).
 - **Non-Destructive Cloud Sync (`src/x3-sync.ts`):**
   - Strictly **merge-only** (`HSET` per record ID; never wipes Redis hashes).
   - **10s HTTP timeout + graceful fallback:** If `sync.jbcapp.com` is down or hangs, queries immediately serve your cached Upstash Redis history.
