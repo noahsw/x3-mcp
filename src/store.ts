@@ -38,12 +38,33 @@ interface EncryptedBlob {
   data: string;
 }
 
-function deriveAuthEncryptionKey(): Buffer | null {
-  const secret = process.env.MCP_API_KEY?.trim() || process.env.MCP_PASSPHRASE?.trim();
-  if (!secret) return null;
+function deriveKeyFromSecret(secret: string): Buffer {
   return Buffer.from(
     crypto.hkdfSync('sha256', Buffer.from(secret, 'utf-8'), 'x3-mcp:auth:v1', 'auth-tokens', 32)
   );
+}
+
+/**
+ * Secrets that may have encrypted the X3 tokens at rest, primary first.
+ *
+ * X3_TOKEN_ENCRYPTION_KEY is a dedicated secret so that rotating MCP_API_KEY (e.g. to
+ * cut off a leaked bearer key) no longer makes the stored X3 tokens undecryptable.
+ * MCP_API_KEY / MCP_PASSPHRASE are kept as fallbacks because they encrypted the data
+ * before X3_TOKEN_ENCRYPTION_KEY existed; anything they decrypt is re-encrypted with
+ * the primary key on read.
+ */
+function encryptionSecrets(): string[] {
+  const candidates = [
+    process.env.X3_TOKEN_ENCRYPTION_KEY?.trim(),
+    process.env.MCP_API_KEY?.trim(),
+    process.env.MCP_PASSPHRASE?.trim(),
+  ].filter((v): v is string => Boolean(v));
+  return Array.from(new Set(candidates));
+}
+
+function primaryEncryptionKey(): Buffer | null {
+  const [primary] = encryptionSecrets();
+  return primary ? deriveKeyFromSecret(primary) : null;
 }
 
 function isEncryptedBlob(val: unknown): val is EncryptedBlob {
@@ -58,7 +79,7 @@ function isEncryptedBlob(val: unknown): val is EncryptedBlob {
 }
 
 function encryptTokens(tokens: X3AuthTokens): X3AuthTokens | EncryptedBlob {
-  const key = deriveAuthEncryptionKey();
+  const key = primaryEncryptionKey();
   if (!key) return tokens;
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -75,32 +96,48 @@ function encryptTokens(tokens: X3AuthTokens): X3AuthTokens | EncryptedBlob {
   };
 }
 
-function decryptTokens(raw: unknown): { tokens: X3AuthTokens | null; wasPlaintext: boolean } {
-  if (!raw || typeof raw !== 'object') return { tokens: null, wasPlaintext: false };
+function tryDecrypt(blob: EncryptedBlob, key: Buffer): X3AuthTokens | null {
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(blob.iv, 'base64url'));
+    decipher.setAuthTag(Buffer.from(blob.tag, 'base64url'));
+    const plaintext = Buffer.concat([
+      decipher.update(Buffer.from(blob.data, 'base64url')),
+      decipher.final(),
+    ]).toString('utf-8');
+    return JSON.parse(plaintext) as X3AuthTokens;
+  } catch {
+    return null;
+  }
+}
+
+interface DecryptResult {
+  tokens: X3AuthTokens | null;
+  /** True when the record should be rewritten under the primary key (plaintext or an older key). */
+  needsReencrypt: boolean;
+}
+
+function decryptTokens(raw: unknown): DecryptResult {
+  if (!raw || typeof raw !== 'object') return { tokens: null, needsReencrypt: false };
   if (isEncryptedBlob(raw)) {
-    const key = deriveAuthEncryptionKey();
-    if (!key) return { tokens: null, wasPlaintext: false };
-    try {
-      const decipher = crypto.createDecipheriv(
-        'aes-256-gcm',
-        key,
-        Buffer.from(raw.iv, 'base64url')
-      );
-      decipher.setAuthTag(Buffer.from(raw.tag, 'base64url'));
-      const plaintext = Buffer.concat([
-        decipher.update(Buffer.from(raw.data, 'base64url')),
-        decipher.final(),
-      ]).toString('utf-8');
-      return { tokens: JSON.parse(plaintext) as X3AuthTokens, wasPlaintext: false };
-    } catch {
-      return { tokens: null, wasPlaintext: false };
+    const secrets = encryptionSecrets();
+    for (let i = 0; i < secrets.length; i++) {
+      const tokens = tryDecrypt(raw, deriveKeyFromSecret(secrets[i]));
+      if (tokens) return { tokens, needsReencrypt: i > 0 };
     }
+    // Never return null here: callers treat null as "no tokens yet" and would re-seed from
+    // X3_ACCESS_TOKEN / X3_REFRESH_TOKEN, silently replacing the live (rotated) refresh token
+    // with a stale one. Fail loudly so the key can be restored instead.
+    throw new Error(
+      'Stored X3 tokens could not be decrypted with X3_TOKEN_ENCRYPTION_KEY, MCP_API_KEY or MCP_PASSPHRASE. ' +
+        'If you rotated one of these, restore its previous value (or set the previous value as ' +
+        'X3_TOKEN_ENCRYPTION_KEY). Otherwise delete the x3:auth record to re-seed from X3_ACCESS_TOKEN / X3_REFRESH_TOKEN.'
+    );
   }
   const candidate = raw as Partial<X3AuthTokens>;
   if (typeof candidate.accessToken === 'string') {
-    return { tokens: candidate as X3AuthTokens, wasPlaintext: true };
+    return { tokens: candidate as X3AuthTokens, needsReencrypt: primaryEncryptionKey() !== null };
   }
-  return { tokens: null, wasPlaintext: false };
+  return { tokens: null, needsReencrypt: false };
 }
 
 export interface DataStore {
@@ -134,6 +171,8 @@ export interface DataStore {
   consumeOAuthCode(code: string): Promise<OAuthCodeRecord | null>;
 
   getRevocationEpoch(): Promise<number>;
+  /** Invalidates every OAuth access and refresh token issued so far; returns the new epoch. */
+  bumpRevocationEpoch(): Promise<number>;
   setRefreshTokenJti(jti: string, ttlSeconds: number): Promise<void>;
   /** Atomically deletes a refresh token jti; returns true only for the single caller that removed it. */
   consumeRefreshTokenJti(jti: string): Promise<boolean>;
@@ -168,6 +207,10 @@ export async function acquireLock(
   }
 }
 
+// Write ARGV[2] only if the key still holds exactly ARGV[1] (compare-and-set).
+const COMPARE_AND_SET_LUA =
+  "if redis.call('get', KEYS[1]) == ARGV[1] then redis.call('set', KEYS[1], ARGV[2]) return 1 else return 0 end";
+
 const RELEASE_LOCK_LUA =
   "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
@@ -198,17 +241,32 @@ function parseHashMap<T>(raw: Record<string, unknown> | null): Record<string, T>
 class UpstashStore implements DataStore {
   readonly backend = 'upstash-redis' as const;
   private redis: Redis;
+  /** Same database without JSON deserialization, for byte-exact compare-and-set. */
+  private rawRedis: Redis;
 
   constructor(url: string, token: string) {
     this.redis = new Redis({ url, token });
+    this.rawRedis = new Redis({ url, token, automaticDeserialization: false });
   }
 
   async getAuthTokens(): Promise<X3AuthTokens | null> {
-    const raw = await this.redis.get<unknown>(KEYS.auth);
-    const { tokens, wasPlaintext } = decryptTokens(raw);
-    // Seamlessly upgrade legacy plaintext auth record in Redis to AES-256-GCM
-    if (tokens && wasPlaintext && deriveAuthEncryptionKey()) {
-      await this.setAuthTokens(tokens).catch(() => {});
+    const stored = await this.rawRedis.get<string>(KEYS.auth);
+    if (stored === null || stored === undefined) return null;
+    let parsed: unknown = stored;
+    if (typeof stored === 'string') {
+      try {
+        parsed = JSON.parse(stored);
+      } catch {
+        parsed = null;
+      }
+    }
+    const { tokens, needsReencrypt } = decryptTokens(parsed);
+    // Upgrade a plaintext or older-key record to the primary key. Compare-and-set so that if a
+    // concurrent token refresh has just written new tokens, these older ones never overwrite them.
+    if (tokens && needsReencrypt && typeof stored === 'string') {
+      await this.rawRedis
+        .eval(COMPARE_AND_SET_LUA, [KEYS.auth], [stored, JSON.stringify(encryptTokens(tokens))])
+        .catch(() => {});
     }
     return tokens;
   }
@@ -321,6 +379,10 @@ class UpstashStore implements DataStore {
   async getRevocationEpoch(): Promise<number> {
     const val = await this.redis.get<number>(KEYS.oauthRevocationEpoch);
     return typeof val === 'number' && Number.isFinite(val) ? val : 0;
+  }
+
+  async bumpRevocationEpoch(): Promise<number> {
+    return this.redis.incr(KEYS.oauthRevocationEpoch);
   }
 
   async setRefreshTokenJti(jti: string, ttlSeconds: number): Promise<void> {
@@ -449,8 +511,8 @@ export class LocalFileStore implements DataStore {
   getAuthTokens() {
     return this.exclusive(async () => {
       const db = await this.read();
-      const { tokens, wasPlaintext } = decryptTokens(db.auth);
-      if (tokens && wasPlaintext && deriveAuthEncryptionKey()) {
+      const { tokens, needsReencrypt } = decryptTokens(db.auth);
+      if (tokens && needsReencrypt) {
         db.auth = encryptTokens(tokens);
         await this.write(db);
       }
@@ -553,6 +615,12 @@ export class LocalFileStore implements DataStore {
 
   getRevocationEpoch() {
     return this.view((db) => db.revocationEpoch ?? 0);
+  }
+  bumpRevocationEpoch() {
+    return this.mutate((db) => {
+      db.revocationEpoch = (db.revocationEpoch ?? 0) + 1;
+      return db.revocationEpoch;
+    });
   }
 
   async setRefreshTokenJti(jti: string, ttlSeconds: number) {

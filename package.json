@@ -9,7 +9,8 @@
     "test": "tsx --test tests/*.test.ts",
     "extract-tokens": "node scripts/extract-tokens.mjs",
     "test:sync": "tsx scripts/test-sync.ts",
-    "test:mcp": "tsx scripts/test-mcp.ts"
+    "test:mcp": "tsx scripts/test-mcp.ts",
+    "revoke-tokens": "tsx scripts/revoke-tokens.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.0",

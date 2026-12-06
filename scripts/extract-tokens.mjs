@@ -71,6 +71,9 @@ existing.set('X3_AUTH0_CLIENT_ID', clientId);
 if (!existing.get('MCP_API_KEY')) {
   existing.set('MCP_API_KEY', crypto.randomBytes(32).toString('hex'));
 }
+if (!existing.get('X3_TOKEN_ENCRYPTION_KEY')) {
+  existing.set('X3_TOKEN_ENCRYPTION_KEY', crypto.randomBytes(32).toString('hex'));
+}
 if (!existing.get('MCP_PASSPHRASE')) {
   existing.set('MCP_PASSPHRASE', crypto.randomBytes(12).toString('base64url'));
 }
