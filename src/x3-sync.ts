@@ -22,6 +22,13 @@ const DEFAULT_CURSOR: SyncCursor = {
 };
 const SYNC_TABLES: SyncTable[] = ['exerciseConfig', 'workoutConfig', 'workout', 'exercise'];
 const AUTO_CHECK_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes
+const FETCH_TIMEOUT_MS = 10_000;
+const MAX_EXISTING_DELETES_PER_SYNC: Record<SyncTable, number> = {
+  exerciseConfig: 5,
+  workoutConfig: 5,
+  workout: 3,
+  exercise: 15,
+};
 
 interface RawChange {
   id: string;
@@ -37,10 +44,34 @@ interface GetChangesResponse {
   changes: RawChange[];
 }
 
-async function x3Fetch<T>(path: string, body?: unknown): Promise<T> {
+type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.trim().length >= 8;
+}
+
+function validateRemoteHashes(raw: unknown): SyncHashes {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Upstream X3 sync returned invalid hashes payload');
+  }
+  const h = raw as Record<string, unknown>;
+  if (!isNonEmptyString(h.workout) || !isNonEmptyString(h.exercise)) {
+    throw new Error('Upstream X3 sync hashes missing workout/exercise hashes — refusing to sync');
+  }
+  return h as SyncHashes;
+}
+
+function validateChangesPage(raw: unknown): GetChangesResponse {
+  if (!raw || typeof raw !== 'object' || !Array.isArray((raw as GetChangesResponse).changes)) {
+    throw new Error('Upstream X3 sync returned malformed changes page — preserving local cache');
+  }
+  return raw as GetChangesResponse;
+}
+
+async function x3Fetch<T>(path: string, body?: unknown, fetchImpl: FetchLike = fetch): Promise<T> {
   const attempt = async (forceRefresh: boolean): Promise<Response> => {
     const token = await getValidX3AccessToken(forceRefresh);
-    return fetch(`${SYNC_BASE_URL}${path}`, {
+    return fetchImpl(`${SYNC_BASE_URL}${path}`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -49,6 +80,7 @@ async function x3Fetch<T>(path: string, body?: unknown): Promise<T> {
         'User-Agent': 'X3F/252 CFNetwork/3896.200.61 Darwin/27.2.0',
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
   };
 
@@ -316,6 +348,8 @@ export interface SyncResult {
   complete: boolean;
   upserted: Record<SyncTable, number>;
   deleted: Record<SyncTable, number>;
+  blockedDeletes: Record<SyncTable, number>;
+  skippedDowngrades: number;
   pagesFetched: number;
   remainingByTable: Partial<Record<SyncTable, number>>;
   durationMs: number;
@@ -328,6 +362,8 @@ export interface SyncOptions {
   timeBudgetMs?: number;
   /** Page size passed to /get-changes */
   pageLimit?: number;
+  /** Optional custom fetch implementation (used in unit tests) */
+  fetchImpl?: FetchLike;
 }
 
 export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult> {
@@ -335,6 +371,7 @@ export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult>
   const store = getStore();
   const timeBudgetMs = options.timeBudgetMs ?? 45_000;
   const pageLimit = options.pageLimit ?? 50;
+  const fetchImpl = options.fetchImpl ?? fetch;
 
   const upserted: Record<SyncTable, number> = {
     exerciseConfig: 0,
@@ -348,21 +385,32 @@ export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult>
     workout: 0,
     exercise: 0,
   };
+  const blockedDeletes: Record<SyncTable, number> = {
+    exerciseConfig: 0,
+    workoutConfig: 0,
+    workout: 0,
+    exercise: 0,
+  };
+  let skippedDowngrades = 0;
   const remainingByTable: Partial<Record<SyncTable, number>> = {};
   let pagesFetched = 0;
 
   try {
     const meta = await store.getSyncMeta();
-    const remoteHashes = await x3Fetch<SyncHashes>('/get-hashes-v2');
+    const rawHashes = await x3Fetch<unknown>('/get-hashes-v2', undefined, fetchImpl);
+    const remoteHashes = validateRemoteHashes(rawHashes);
     const nowIso = new Date().toISOString();
 
-    if (options.forceFullResync) {
-      meta.hashes = {};
-      meta.cursors = {};
-    }
+    const workingMeta = {
+      ...meta,
+      hashes: options.forceFullResync ? {} : { ...meta.hashes },
+      cursors: options.forceFullResync ? {} : { ...meta.cursors },
+    };
 
     const tablesToSync = SYNC_TABLES.filter(
-      (t) => options.forceFullResync || meta.hashes[t] !== remoteHashes[t]
+      (t) =>
+        isNonEmptyString(remoteHashes[t]) &&
+        (options.forceFullResync || workingMeta.hashes[t] !== remoteHashes[t])
     );
 
     if (tablesToSync.length === 0) {
@@ -376,16 +424,43 @@ export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult>
         complete: true,
         upserted,
         deleted,
+        blockedDeletes,
+        skippedDowngrades,
         pagesFetched: 0,
         remainingByTable,
         durationMs,
       };
     }
 
+    // Snapshot existing keys/records once so we can enforce non-destructive delete circuit breakers
+    // and prevent empty/corrupted cloud records from overwriting recorded workouts.
+    const [existingExerciseConfigs, existingWorkoutConfigs, existingWorkouts, existingExercises] =
+      await Promise.all([
+        tablesToSync.includes('exerciseConfig')
+          ? store.getExerciseConfigs()
+          : Promise.resolve({} as Record<string, ExerciseConfig>),
+        tablesToSync.includes('workoutConfig')
+          ? store.getWorkoutConfigs()
+          : Promise.resolve({} as Record<string, WorkoutConfig>),
+        tablesToSync.includes('workout')
+          ? store.getWorkouts()
+          : Promise.resolve({} as Record<string, CompactWorkout>),
+        tablesToSync.includes('exercise')
+          ? store.getExercises()
+          : Promise.resolve({} as Record<string, CompactExercise>),
+      ]);
+
+    const existingIdSets: Record<SyncTable, Set<string>> = {
+      exerciseConfig: new Set(Object.keys(existingExerciseConfigs)),
+      workoutConfig: new Set(Object.keys(existingWorkoutConfigs)),
+      workout: new Set(Object.keys(existingWorkouts)),
+      exercise: new Set(Object.keys(existingExercises)),
+    };
+
     let complete = true;
 
     for (const table of tablesToSync) {
-      let cursor: SyncCursor = meta.cursors[table] ?? { ...DEFAULT_CURSOR };
+      let cursor: SyncCursor = workingMeta.cursors[table] ?? { ...DEFAULT_CURSOR };
       let tableFinished = false;
 
       while (!tableFinished) {
@@ -394,20 +469,27 @@ export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult>
           break;
         }
 
-        const page = await x3Fetch<GetChangesResponse>('/get-changes', {
-          table,
-          date: cursor.date,
-          id: cursor.id,
-          limit: pageLimit,
-        });
+        const rawPage = await x3Fetch<unknown>(
+          '/get-changes',
+          {
+            table,
+            date: cursor.date,
+            id: cursor.id,
+            limit: pageLimit,
+          },
+          fetchImpl
+        );
+        const page = validateChangesPage(rawPage);
         pagesFetched += 1;
 
-        const deletes: string[] = [];
+        const candidateDeletes: string[] = [];
         const rawUpdates: Record<string, unknown>[] = [];
 
-        for (const change of page.changes ?? []) {
+        for (const change of page.changes) {
           if (change.action === 'delete') {
-            deletes.push(change.id);
+            if (typeof change.id === 'string' && change.id) {
+              candidateDeletes.push(change.id);
+            }
           } else {
             try {
               const parsed = JSON.parse(change.data) as Record<string, unknown>;
@@ -419,28 +501,55 @@ export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult>
           }
         }
 
+        // Mass-delete circuit breaker: only count deletes targeting records we actually hold in cache.
+        // If upstream attempts to wipe more than the safe per-sync limit, block all deletes for this page.
+        const existingTargeted = candidateDeletes.filter((id) => existingIdSets[table].has(id));
+        const maxAllowed = MAX_EXISTING_DELETES_PER_SYNC[table];
+        let safeDeletes: string[] = [];
+        if (deleted[table] + existingTargeted.length > maxAllowed) {
+          blockedDeletes[table] += existingTargeted.length;
+          console.error(
+            `X3 sync safety guard blocked ${existingTargeted.length} delete(s) on ${table} (limit ${maxAllowed})`
+          );
+        } else {
+          safeDeletes = existingTargeted;
+          for (const id of safeDeletes) existingIdSets[table].delete(id);
+        }
+
         if (table === 'exerciseConfig') {
-          await store.upsertExerciseConfigs(rawUpdates.map(toCompactExerciseConfig), deletes);
+          await store.upsertExerciseConfigs(rawUpdates.map(toCompactExerciseConfig), safeDeletes);
         } else if (table === 'workoutConfig') {
-          await store.upsertWorkoutConfigs(rawUpdates.map(toCompactWorkoutConfig), deletes);
+          await store.upsertWorkoutConfigs(rawUpdates.map(toCompactWorkoutConfig), safeDeletes);
         } else if (table === 'workout') {
-          await store.upsertWorkouts(rawUpdates.map(toCompactWorkout), deletes);
+          const compact = rawUpdates.map(toCompactWorkout);
+          await store.upsertWorkouts(compact, safeDeletes);
+          for (const w of compact) existingIdSets.workout.add(w.id);
         } else if (table === 'exercise') {
-          const converted = rawUpdates.map(toCompactExerciseWithReps);
+          const converted = rawUpdates.map(toCompactExerciseWithReps).filter((item) => {
+            // No-downgrade guard: never overwrite an existing recorded exercise with a 0-rep payload
+            const prev = existingExercises[item.exercise.id];
+            if (prev && prev.recordedRepCount > 0 && item.exercise.recordedRepCount === 0) {
+              skippedDowngrades += 1;
+              return false;
+            }
+            existingExercises[item.exercise.id] = item.exercise;
+            existingIdSets.exercise.add(item.exercise.id);
+            return true;
+          });
           await Promise.all([
             store.upsertExercises(
               converted.map((x) => x.exercise),
-              deletes
+              safeDeletes
             ),
             store.upsertExerciseReps(
               converted.map((x) => x.repsRecord),
-              deletes
+              safeDeletes
             ),
           ]);
         }
 
         upserted[table] += rawUpdates.length;
-        deleted[table] += deletes.length;
+        deleted[table] += safeDeletes.length;
 
         const nextCursor: SyncCursor = {
           date: page.latestDate || cursor.date,
@@ -451,20 +560,20 @@ export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult>
           nextCursor.date === cursor.date && nextCursor.id === cursor.id && page.remaining > 0;
 
         cursor = nextCursor;
-        meta.cursors[table] = cursor;
+        workingMeta.cursors[table] = cursor;
 
         if ((page.remaining ?? 0) <= 0 || cursorStuck) {
           tableFinished = true;
-          meta.hashes[table] = remoteHashes[table];
+          workingMeta.hashes[table] = remoteHashes[table];
           remainingByTable[table] = 0;
         } else {
           remainingByTable[table] = page.remaining;
         }
 
-        // Persist checkpoint after each page so partial backfills never lose work
-        meta.lastCheckedAt = new Date().toISOString();
-        meta.lastSyncedAt = meta.lastCheckedAt;
-        await store.setSyncMeta(meta);
+        // Persist checkpoint only after valid data has been merged safely
+        workingMeta.lastCheckedAt = new Date().toISOString();
+        workingMeta.lastSyncedAt = workingMeta.lastCheckedAt;
+        await store.setSyncMeta(workingMeta);
       }
 
       if (!complete) break;
@@ -479,6 +588,8 @@ export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult>
       complete,
       upserted,
       deleted,
+      blockedDeletes,
+      skippedDowngrades,
       pagesFetched,
       remainingByTable,
       durationMs,
