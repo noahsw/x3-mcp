@@ -63,8 +63,6 @@ interface SignedTokenPayload {
   cid: string;
   scope: string;
   jti?: string;
-  /** Refresh-token family: every token rotated from one authorization shares it. */
-  fam?: string;
   ver?: number;
   iat: number;
   exp: number;
@@ -212,12 +210,11 @@ function renderAuthorizePage(params: {
 </html>`;
 }
 
-async function issueTokenPair(clientId: string, scope: string, family?: string) {
+async function issueTokenPair(clientId: string, scope: string) {
   const store = getStore();
   const epoch = await store.getRevocationEpoch();
   const nowSec = Math.floor(Date.now() / 1000);
   const refreshJti = crypto.randomBytes(24).toString('base64url');
-  const fam = family ?? crypto.randomBytes(16).toString('base64url');
 
   await store.setRefreshTokenJti(refreshJti, REFRESH_TOKEN_TTL_SEC);
 
@@ -237,7 +234,6 @@ async function issueTokenPair(clientId: string, scope: string, family?: string) 
     cid: clientId,
     scope,
     jti: refreshJti,
-    fam,
     ver: epoch,
     iat: nowSec,
     exp: nowSec + REFRESH_TOKEN_TTL_SEC,
@@ -573,28 +569,18 @@ export function registerOAuthRoutes(app: Hono): void {
         return c.json({ error: 'invalid_grant', error_description: 'Refresh token is not rotatable' }, 400);
       }
 
-      if (verified.fam && (await store.isRefreshFamilyRevoked(verified.fam))) {
-        return c.json(
-          { error: 'invalid_grant', error_description: 'Refresh token has been revoked' },
-          400
-        );
-      }
-
       // Single-use rotation: the atomic delete lets exactly one concurrent caller through.
       const consumed = await store.consumeRefreshTokenJti(verified.jti);
       if (!consumed) {
-        // A validly signed, unexpired refresh token that was already rotated is being replayed.
-        // Per OAuth 2.1 reuse detection, assume it leaked and revoke every refresh token in its family.
-        if (verified.fam) {
-          await store.revokeRefreshFamily(verified.fam, REFRESH_TOKEN_TTL_SEC);
-        }
+        // Deliberately no family-wide revocation on replay: a client retrying after a lost
+        // response would otherwise be logged out. The replayed token is simply rejected.
         return c.json(
-          { error: 'invalid_grant', error_description: 'Refresh token already used; authorization revoked' },
+          { error: 'invalid_grant', error_description: 'Refresh token already used or revoked' },
           400
         );
       }
 
-      return c.json(await issueTokenPair(verified.cid, verified.scope, verified.fam));
+      return c.json(await issueTokenPair(verified.cid, verified.scope));
     }
 
     return c.json({ error: 'unsupported_grant_type' }, 400);

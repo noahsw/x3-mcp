@@ -26,7 +26,6 @@ const KEYS = {
   oauthClientPrefix: 'x3:oauth:client:',
   oauthCodePrefix: 'x3:oauth:code:',
   oauthRefreshPrefix: 'x3:oauth:rt:',
-  oauthRefreshFamilyRevokedPrefix: 'x3:oauth:rtfam_revoked:',
   oauthRevocationEpoch: 'x3:oauth:revocation_epoch',
   rateLimitPrefix: 'x3:rl:',
   lockPrefix: 'x3:lock:',
@@ -138,8 +137,6 @@ export interface DataStore {
   setRefreshTokenJti(jti: string, ttlSeconds: number): Promise<void>;
   /** Atomically deletes a refresh token jti; returns true only for the single caller that removed it. */
   consumeRefreshTokenJti(jti: string): Promise<boolean>;
-  isRefreshFamilyRevoked(family: string): Promise<boolean>;
-  revokeRefreshFamily(family: string, ttlSeconds: number): Promise<void>;
 
   incrementRateLimit(bucket: string, windowSeconds: number): Promise<number>;
 
@@ -334,13 +331,6 @@ class UpstashStore implements DataStore {
     return (await this.redis.del(`${KEYS.oauthRefreshPrefix}${jti}`)) === 1;
   }
 
-  async isRefreshFamilyRevoked(family: string): Promise<boolean> {
-    return (await this.redis.exists(`${KEYS.oauthRefreshFamilyRevokedPrefix}${family}`)) === 1;
-  }
-
-  async revokeRefreshFamily(family: string, ttlSeconds: number): Promise<void> {
-    await this.redis.set(`${KEYS.oauthRefreshFamilyRevokedPrefix}${family}`, 1, { ex: ttlSeconds });
-  }
 
   async incrementRateLimit(bucket: string, windowSeconds: number): Promise<number> {
     const key = `${KEYS.rateLimitPrefix}${bucket}`;
@@ -373,7 +363,6 @@ interface LocalFileDb {
   oauthClients: Record<string, OAuthClientRecord>;
   oauthCodes: Record<string, OAuthCodeRecord>;
   oauthRefreshJtis: Record<string, number>;
-  oauthRevokedFamilies: Record<string, number>;
   revocationEpoch: number;
 }
 
@@ -388,7 +377,6 @@ const EMPTY_LOCAL_DB: LocalFileDb = {
   oauthClients: {},
   oauthCodes: {},
   oauthRefreshJtis: {},
-  oauthRevokedFamilies: {},
   revocationEpoch: 0,
 };
 
@@ -577,17 +565,6 @@ export class LocalFileStore implements DataStore {
       const exp = db.oauthRefreshJtis[jti];
       delete db.oauthRefreshJtis[jti];
       return Boolean(exp) && Date.now() <= exp;
-    });
-  }
-  isRefreshFamilyRevoked(family: string) {
-    return this.view((db) => {
-      const exp = db.oauthRevokedFamilies[family];
-      return Boolean(exp) && Date.now() <= exp;
-    });
-  }
-  async revokeRefreshFamily(family: string, ttlSeconds: number) {
-    await this.mutate((db) => {
-      db.oauthRevokedFamilies[family] = Date.now() + ttlSeconds * 1000;
     });
   }
 

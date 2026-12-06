@@ -135,7 +135,7 @@ Computed per exercise from your latest up-to-3 sets on the current band:
   - **No-downgrade guard:** Prevents a corrupt `0`-rep cloud payload from overwriting an existing cached exercise with recorded reps.
 - **Security Hardening (`src/oauth.ts`, `src/store.ts`, `server.ts`):**
   - Built-in single-user **OAuth 2.1 + PKCE S256 + Dynamic Client Registration** (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`), plus direct `Authorization: Bearer <MCP_API_KEY>` support.
-  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id`/`https://` redirect URI validation, atomic single-use auth codes & refresh token rotation with reuse detection (replaying a rotated refresh token revokes that whole authorization), IP-based Redis rate limiting, and optional `MCP_DISABLE_DCR=true` to freeze client registration once connected.
+  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id`/`https://` redirect URI validation, atomic single-use auth codes & refresh token rotation (a replayed refresh token is rejected without revoking the rest of the session), IP-based Redis rate limiting, and optional `MCP_DISABLE_DCR=true` to freeze client registration once connected.
   - Upstream X3 Auth0 tokens (`x3:auth`) are encrypted at rest in Redis with **AES-256-GCM** (HKDF key derived from `MCP_API_KEY`) and auto-refresh on demand whenever the 30-day access token nears expiry.
   - All Redis keys are namespaced under `x3:*`, so this server can safely share a free Upstash Redis database alongside other personal MCP servers.
 

@@ -191,7 +191,7 @@ describe('Concurrency safety (parallel tool calls / serverless invocations)', ()
       assert.equal(results.filter((r) => r.status === 200).length, 1);
     });
 
-    it('rotates a refresh token once under concurrency and revokes its family on replay', async () => {
+    it('rotates a refresh token once under concurrency without logging the client out on replay', async () => {
       const { clientId, verifier, code } = await mintCode();
       const pair = (await (
         await tokenRequest({
@@ -211,15 +211,14 @@ describe('Concurrency safety (parallel tool calls / serverless invocations)', ()
       const winners = racing.filter((r) => r.status === 200);
       assert.equal(winners.length, 1, 'a refresh token must be single-use even under concurrency');
 
-      // The losing requests were replays of a rotated token, so the whole family is revoked:
-      // the token the winner received no longer works either.
+      // The losing replays are rejected, but nothing else is revoked: the token the
+      // winner received keeps working.
       const rotated = (await winners[0].json()) as { refresh_token: string };
-      const afterReplay = await tokenRequest({
+      const next = await tokenRequest({
         grant_type: 'refresh_token',
         refresh_token: rotated.refresh_token,
       });
-      assert.equal(afterReplay.status, 400);
-      assert.match(String(((await afterReplay.json()) as { error_description: string }).error_description), /revoked/);
+      assert.equal(next.status, 200);
     });
 
     it('keeps sequential rotation working when there is no replay', async () => {
