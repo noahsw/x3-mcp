@@ -529,6 +529,92 @@ export const HANDICAP_SPIKE_THRESHOLD = 1.15;
 /** Minimum prior sets before a per-set vsTypicalSet comparison is reported. */
 export const MIN_TYPICAL_SET_BASIS = 3;
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Lookback for baselines and the typical-set reference: baselineWindowDays, backfilled up to 2x (min 180 days). */
+function lookbackMs(baselineWindowDays: number) {
+  return {
+    windowMs: baselineWindowDays * DAY_MS,
+    maxBackfillMs: Math.max(180, baselineWindowDays * 2) * DAY_MS,
+  };
+}
+
+/**
+ * "Typical set" reference for a set at `ts`: median effectiveForce of the sets in `history`
+ * strictly before it, over the baseline lookback (baselineWindowDays, backfilled to at least 6
+ * prior sets within the max backfill). Excluding the set itself means an off day can't drag
+ * down its own reference; the median keeps one glitch or sick day from moving "normal".
+ * Null with fewer than 3 prior sets, where a median is too noisy to mean anything.
+ */
+function typicalEffectiveForceBefore(
+  history: Array<{ ts: number; effectiveForce: number }>,
+  ts: number,
+  baselineWindowDays: number
+): number | null {
+  const { windowMs, maxBackfillMs } = lookbackMs(baselineWindowDays);
+  const prior = history.filter((p) => p.ts < ts && ts - p.ts <= maxBackfillMs);
+  const inWindow = prior.filter((p) => ts - p.ts <= windowMs);
+  const pool = inWindow.length >= HANDICAP_WINDOW_SETS ? inWindow : prior.slice(-HANDICAP_WINDOW_SETS);
+  if (pool.length < MIN_TYPICAL_SET_BASIS) return null;
+  return median(pool.map((p) => p.effectiveForce), 1);
+}
+
+function vsTypical(effectiveForce: number, typicalEffectiveForce: number | null): number | null {
+  return typicalEffectiveForce !== null && typicalEffectiveForce > 0
+    ? round((effectiveForce / typicalEffectiveForce) * 100, 1)
+    : null;
+}
+
+export interface TypicalSetComparison {
+  vsTypicalSet: number | null;
+  typicalEffectiveForce: number | null;
+}
+
+/**
+ * vsTypicalSet for specific sets (by exercise id), computed exactly as get_strength_index does
+ * with its defaults: each lift's full history, inaccurate and 0-rep sets excluded, no band
+ * filter, 90-day lookback. Only the requested sets are scored, so this stays cheap enough to
+ * attach to every set in list_workouts. Ids that aren't scorable (inaccurate, 0 reps) are absent.
+ */
+export function computeTypicalSetComparisons(
+  dataset: Dataset,
+  exerciseIds: Iterable<string>,
+  baselineWindowDays = 90
+): Map<string, TypicalSetComparison> {
+  const wanted = new Set(exerciseIds);
+  const byName = new Map<string, Array<{ id: string; ts: number; effectiveForce: number }>>();
+  const namesNeeded = new Set<string>();
+  for (const ex of dataset.exercises) {
+    if (ex.repCount <= 0 || ex.peakForce <= 0 || ex.isInaccurate) continue;
+    const arr = byName.get(ex.exerciseName) ?? [];
+    arr.push({ id: ex.id, ts: Date.parse(ex.createdAt), effectiveForce: computeEffectiveForce(ex).effectiveForce });
+    byName.set(ex.exerciseName, arr);
+    if (wanted.has(ex.id)) namesNeeded.add(ex.exerciseName);
+  }
+
+  const out = new Map<string, TypicalSetComparison>();
+  for (const name of namesNeeded) {
+    const history = byName.get(name)!;
+    for (const set of history) {
+      if (!wanted.has(set.id)) continue;
+      const typicalEffectiveForce = typicalEffectiveForceBefore(history, set.ts, baselineWindowDays);
+      out.set(set.id, { vsTypicalSet: vsTypical(set.effectiveForce, typicalEffectiveForce), typicalEffectiveForce });
+    }
+  }
+  return out;
+}
+
+/**
+ * One number for a whole workout: the median vsTypicalSet across its scored lifts. Day-level
+ * factors (sleep, recovery, illness) move every lift together, while one lift's reading is
+ * mostly its own day-to-day noise, so the median is a far steadier "was this a good day?"
+ * signal than any single lift. Null when fewer than 2 lifts have a comparison.
+ */
+export function workoutVsTypical(values: Array<number | null | undefined>): number | null {
+  const scored = values.filter((v): v is number => typeof v === 'number');
+  return scored.length >= 2 ? median(scored, 1) : null;
+}
+
 export interface SlidingHandicapResult<T extends { effectiveForce: number }> {
   score: number;
   windows: number;
@@ -627,8 +713,7 @@ function evaluateContinuousExercise(
   setsChronological: HydratedExercise[],
   options: { baselineWindowDays: number; excludeNotedSets: boolean; includeSets: boolean }
 ) {
-  const windowMs = options.baselineWindowDays * 24 * 60 * 60 * 1000;
-  const maxBackfillMs = Math.max(180, options.baselineWindowDays * 2) * 24 * 60 * 60 * 1000;
+  const { windowMs, maxBackfillMs } = lookbackMs(options.baselineWindowDays);
 
   const annotated = setsChronological.map((ex) => {
     const workoutNote = dataset.workoutsById[ex.workoutId]?.note?.trim() || '';
@@ -707,19 +792,6 @@ function evaluateContinuousExercise(
     };
   };
 
-  // "Typical set" reference for one set: median effectiveForce of the usable sets strictly
-  // before it, over the same lookback as the baseline (baselineWindowDays, backfilled to at
-  // least 6 prior sets within maxBackfillMs). Excluding the set itself means an off day can't
-  // drag down its own reference; the median keeps one glitch or sick day from moving "normal".
-  // Null with fewer than 3 prior sets, where a median is too noisy to mean anything.
-  const typicalBefore = (ts: number): number | null => {
-    const prior = usable.filter((p) => p.ts < ts && ts - p.ts <= maxBackfillMs);
-    const inWindow = prior.filter((p) => ts - p.ts <= windowMs);
-    const pool =
-      inWindow.length >= HANDICAP_WINDOW_SETS ? inWindow : prior.slice(-HANDICAP_WINDOW_SETS);
-    if (pool.length < MIN_TYPICAL_SET_BASIS) return null;
-    return median(pool.map((p) => p.effectiveForce), 1);
-  };
 
   // Per-set timeline: rollingStrengthIndex is the index as it stood right after each set,
   // computed exactly like the summary (so the final point equals the summary value).
@@ -728,11 +800,8 @@ function evaluateContinuousExercise(
     ? annotated.map((item) => {
         const pool = usable.filter((p) => p.ts <= item.ts);
         const rollingStrengthIndex = pool.length > 0 ? computeIndexAsOf(pool).rollingStrengthIndex : null;
-        const typicalEffectiveForce = typicalBefore(item.ts);
-        const vsTypicalSet =
-          typicalEffectiveForce !== null && typicalEffectiveForce > 0
-            ? round((item.effectiveForce / typicalEffectiveForce) * 100, 1)
-            : null;
+        const typicalEffectiveForce = typicalEffectiveForceBefore(usable, item.ts, options.baselineWindowDays);
+        const vsTypicalSet = vsTypical(item.effectiveForce, typicalEffectiveForce);
         return {
           date: item.ex.date,
           workoutId: item.ex.workoutId,

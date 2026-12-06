@@ -8,6 +8,8 @@ import {
   buildStrengthIndex,
   comparePeriods,
   computeEffectiveForce,
+  computeTypicalSetComparisons,
+  workoutVsTypical,
   filterByDateRange,
   loadDataset,
   normalizeQuery,
@@ -69,7 +71,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'List X3 Workouts',
       description:
-        'Lists X3 Force workouts with optional date range and workout type filters (e.g. "Push Day", "Pull Day"). Each workout includes duration, heart-rate summary, workout note, total force score, and every exercise performed with band, reps, fullReps, partialReps, effectiveReps, peakForce, cross-band effectiveForce, totalForceScore, and exercise-level note (for catching pain/tweak flags in one call).',
+        'Lists X3 Force workouts with optional date range and workout type filters (e.g. "Push Day", "Pull Day"). Each workout includes duration, heart-rate summary, workout note, total force score, and every exercise performed with band, reps, fullReps, partialReps, effectiveReps, peakForce, cross-band effectiveForce, totalForceScore, and exercise-level note (for catching pain/tweak flags in one call). Each exercise also has vsTypicalSet (that set vs. the median of your prior sets of the lift, ~100 = a normal day, identical to get_strength_index), and each workout has workoutVsTypical: the median vsTypicalSet across its lifts, the steadiest one-number answer to "was this a good or bad day?". A single lift swings a few percent from noise alone, so judge the day by workoutVsTypical rather than by any one lift.',
       inputSchema: {
         startDate: z
           .string()
@@ -111,21 +113,17 @@ export function createX3McpServer(): McpServer {
           list = list.slice().reverse();
         }
         const totalMatching = list.length;
-        const sliced = list.slice(0, limit).map((w) => ({
-          id: w.id,
-          date: w.date,
-          createdAt: w.createdAt,
-          workoutName: w.workoutName,
-          activeDurationSec: w.activeDurationSec,
-          totalDurationSec: w.totalDurationSec,
-          workoutTotalForceScore: w.workoutTotalForceScore,
-          workoutMaxPeakForce: w.workoutMaxPeakForce,
-          heartRate: w.heartRate,
-          note: w.note || undefined,
-          exercises: w.exercises
+        const page = list.slice(0, limit);
+        const typical = computeTypicalSetComparisons(
+          dataset,
+          page.flatMap((w) => w.exercises.map((e) => e.id))
+        );
+        const sliced = page.map((w) => {
+          const exercises = w.exercises
             .filter((e) => e.repCount > 0)
             .map((e) => {
               const ef = computeEffectiveForce(e);
+              const t = typical.get(e.id);
               return {
                 id: e.id,
                 name: e.exerciseName,
@@ -136,13 +134,29 @@ export function createX3McpServer(): McpServer {
                 effectiveReps: ef.effectiveReps,
                 peakForce: e.peakForce,
                 effectiveForce: ef.effectiveForce,
+                vsTypicalSet: t?.vsTypicalSet ?? null,
+                typicalEffectiveForce: t?.typicalEffectiveForce ?? null,
                 totalForceScore: e.totalForceScore,
                 durationSec: e.durationSec,
                 note: e.note || undefined,
                 isInaccurate: e.isInaccurate || undefined,
               };
-            }),
-        }));
+            });
+          return {
+            id: w.id,
+            date: w.date,
+            createdAt: w.createdAt,
+            workoutName: w.workoutName,
+            activeDurationSec: w.activeDurationSec,
+            totalDurationSec: w.totalDurationSec,
+            workoutTotalForceScore: w.workoutTotalForceScore,
+            workoutMaxPeakForce: w.workoutMaxPeakForce,
+            heartRate: w.heartRate,
+            note: w.note || undefined,
+            workoutVsTypical: workoutVsTypical(exercises.map((e) => e.vsTypicalSet)),
+            exercises,
+          };
+        });
 
         return {
           totalMatching,
@@ -158,7 +172,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'Get Workout Details',
       description:
-        'Returns full details for a single X3 Force workout by workoutId, including rep-by-rep peak force, force score, and rep duration for every exercise set so you can analyze fatigue drop-off and pacing.',
+        'Returns full details for a single X3 Force workout by workoutId, including rep-by-rep peak force, force score, and rep duration for every exercise set so you can analyze fatigue drop-off and pacing. Also includes per-exercise vsTypicalSet and the workout-level workoutVsTypical (see list_workouts).',
       inputSchema: {
         workoutId: z.string().min(1).describe('Workout UUID returned by list_workouts'),
       },
@@ -172,12 +186,17 @@ export function createX3McpServer(): McpServer {
           return { error: `Workout not found: ${workoutId}` };
         }
         const repsById = await getStore().getExerciseRepsByIds(workout.exercises.map((e) => e.id));
+        const typical = computeTypicalSetComparisons(dataset, workout.exercises.map((e) => e.id));
+        const exercises = workout.exercises.map((e) => ({
+          ...e,
+          vsTypicalSet: typical.get(e.id)?.vsTypicalSet ?? null,
+          typicalEffectiveForce: typical.get(e.id)?.typicalEffectiveForce ?? null,
+          reps: repsById[e.id] ?? [],
+        }));
         return {
           ...workout,
-          exercises: workout.exercises.map((e) => ({
-            ...e,
-            reps: repsById[e.id] ?? [],
-          })),
+          workoutVsTypical: workoutVsTypical(exercises.map((e) => e.vsTypicalSet)),
+          exercises,
         };
       })
   );
