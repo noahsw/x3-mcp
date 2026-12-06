@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   buildExerciseTrends,
@@ -8,11 +11,14 @@ import {
   comparePeriods,
   computeEffectiveForce,
   computeTrimmedHandicap,
+  loadDataset,
   matchExerciseName,
+  SWAPPED_EXERCISE_PAIRS,
   type Dataset,
   type HydratedExercise,
   type HydratedWorkout,
 } from '../src/analytics.js';
+import { LocalFileStore, setStoreForTesting } from '../src/store.js';
 
 function makeExercise(overrides: Partial<HydratedExercise>): HydratedExercise {
   const date = overrides.date ?? '2026-01-01';
@@ -99,6 +105,7 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
       peakForce: 150,
       fullRepAvgMeanForce: 100,
       fullRepCount: 20,
+      partialRepCount: 0,
       repCount: 20,
     });
     const reps25 = computeEffectiveForce({
@@ -106,11 +113,22 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
       peakForce: 150,
       fullRepAvgMeanForce: 100,
       fullRepCount: 25,
+      partialRepCount: 0,
       repCount: 25,
     });
     assert.equal(reps20.workingForce, 120); // 0.4*150 + 0.6*100 = 120
+    assert.equal(reps20.effectiveReps, 20);
     const repGainPct = ((reps25.effectiveForce - reps20.effectiveForce) / reps20.effectiveForce) * 100;
     assert.ok(repGainPct > 6.5 && repGainPct < 7.3, `Expected ~6.9% rep gain, got ${repGainPct}`);
+
+    // Partial-rep capped credit: 15 + 6 partials gets +0.35*6 = 17.1 effectiveReps, capped at 6 partials
+    const p0 = computeEffectiveForce({ top5AvgPeakForce: 150, peakForce: 150, fullRepAvgMeanForce: 100, fullRepCount: 15, partialRepCount: 0, repCount: 15 });
+    const p6 = computeEffectiveForce({ top5AvgPeakForce: 150, peakForce: 150, fullRepAvgMeanForce: 100, fullRepCount: 15, partialRepCount: 6, repCount: 21 });
+    const p20 = computeEffectiveForce({ top5AvgPeakForce: 150, peakForce: 150, fullRepAvgMeanForce: 100, fullRepCount: 15, partialRepCount: 20, repCount: 35 });
+    assert.equal(p6.effectiveReps, 17.1);
+    assert.equal(p20.effectiveReps, 17.1);
+    assert.ok(p6.effectiveForce > p0.effectiveForce);
+    assert.equal(p20.effectiveForce, p6.effectiveForce);
 
     // Heavier working force at solid reps still beats lighter band marathon sets (no inversion)
     const lightSet = computeEffectiveForce({
@@ -246,8 +264,52 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
     const res = buildStrengthIndex(makeDataset(sets), { exercise: 'Calf Raise', baselineWindowDays: 90 });
     assert.ok('exercises' in res && res.exercises);
     const calf = res.exercises[0].continuous;
-    // Because the Jan hand-held set aged out of the 90-day window, steady belt sets score exactly 100
+    // Because the Jan hand-held set (>180d old) aged out, steady belt sets score exactly 100
     assert.equal(calf.rollingStrengthIndex, 100);
+  });
+
+  it('enforces a 6-set minimum baseline across lighter months and computes bandReadiness accurately', () => {
+    // 6 prior sets spanning Aug-Oct (some >90d before Dec 1, within 180d backfill cap) + 6 recent sets
+    const priorDates = ['2026-08-05', '2026-08-18', '2026-09-01', '2026-09-15', '2026-10-01', '2026-10-12'];
+    const recentDates = ['2026-10-25', '2026-11-02', '2026-11-10', '2026-11-18', '2026-11-26', '2026-12-02'];
+    const sets = [
+      ...priorDates.map((d, i) =>
+        makeExercise({ id: `pr-${i}`, workoutId: `wp-${i}`, date: d, exerciseName: 'Deadlift', fullRepCount: 22, partialRepCount: 0, repCount: 22 })
+      ),
+      ...recentDates.map((d, i) =>
+        makeExercise({
+          id: `rc-${i}`,
+          workoutId: `wr-${i}`,
+          date: d,
+          exerciseName: 'Deadlift',
+          // Last 3 sets: 30, 32, 29 full reps -> ready_to_step_up!
+          fullRepCount: i >= 3 ? 30 + (i - 3) : 24,
+          partialRepCount: 0,
+          repCount: i >= 3 ? 30 + (i - 3) : 24,
+          note: i === 5 ? 'Slight back tightness' : '',
+        })
+      ),
+    ];
+
+    const res = buildStrengthIndex(makeDataset(sets), { exercise: 'Deadlift', baselineWindowDays: 90 });
+    assert.ok('exercises' in res && res.exercises);
+    const dl = res.exercises[0].continuous;
+    assert.equal(dl.baselineWindowSets, 6);
+    assert.equal(dl.baselineSetsKept, 3);
+    assert.equal(dl.bandReadiness.status, 'ready_to_step_up');
+    assert.equal(dl.bandReadiness.setsAtOrAbove28FullReps, 3);
+    // Exercise note surfaced inside handicapBreakdown
+    const allRefs = [...dl.handicapBreakdown.kept, ...dl.handicapBreakdown.droppedHigh, ...dl.handicapBreakdown.droppedLow];
+    assert.ok(allRefs.some((r) => r.exerciseNote === 'Slight back tightness'));
+
+    // Verify heavy_build (<15 full reps) and in_range (15-27 full reps)
+    const heavySets = [
+      makeExercise({ id: 'h1', workoutId: 'wh1', date: '2026-11-28', exerciseName: 'Chest Press', fullRepCount: 12, repCount: 12 }),
+      makeExercise({ id: 'h2', workoutId: 'wh2', date: '2026-12-02', exerciseName: 'Chest Press', fullRepCount: 14, repCount: 14 }),
+    ];
+    const heavyRes = buildStrengthIndex(makeDataset(heavySets), { exercise: 'Chest Press' });
+    assert.ok('exercises' in heavyRes && heavyRes.exercises);
+    assert.equal(heavyRes.exercises[0].continuous.bandReadiness.status, 'heavy_build');
   });
 
   it('trims unconfirmed >15% high spikes and low off-days, and confirms a new level once hit twice', () => {
@@ -387,5 +449,96 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
     const tr = buildExerciseTrends(ds, { exercise: 'Chest Press' });
     assert.ok('history' in tr && tr.history);
     assert.equal(tr.history[0].fullReps, 16);
+  });
+
+  it('swaps exerciseConfigId and exerciseName for configured SWAPPED_EXERCISE_PAIRS during loadDataset', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'x3-swap-test-'));
+    const storeFile = path.join(tmpDir, 'store.json');
+    const store = new LocalFileStore(storeFile);
+    setStoreForTesting(store);
+
+    try {
+      const [idL, idR] = SWAPPED_EXERCISE_PAIRS[0];
+      await store.upsertExerciseConfigs(
+        [
+          { id: 'cfg-split-l', name: 'Split Squat (L)', isDefault: false },
+          { id: 'cfg-split-r', name: 'Split Squat (R)', isDefault: false },
+          { id: 'cfg-chest', name: 'Chest Press', isDefault: true },
+        ],
+        []
+      );
+      await store.upsertWorkoutConfigs(
+        [{ id: 'wc-push', name: 'Push Day', isDefault: true, exerciseConfigIds: [] }],
+        []
+      );
+      await store.upsertWorkouts(
+        [
+          {
+            id: 'w-swap',
+            createdAt: '2026-12-02T18:45:56.858Z',
+            updatedAt: '2026-12-02T19:10:00.000Z',
+            date: '2026-12-02',
+            workoutConfigId: 'wc-push',
+            activeDurationSec: 600,
+            totalDurationSec: 900,
+            note: '',
+            exerciseIds: ['ex-chest', idL, idR],
+          },
+        ],
+        []
+      );
+      await store.upsertExercises(
+        [
+          makeExercise({
+            id: 'ex-chest',
+            workoutId: 'w-swap',
+            date: '2026-12-02',
+            exerciseConfigId: 'cfg-chest',
+            peakForce: 157,
+          }),
+          makeExercise({
+            id: idL,
+            workoutId: 'w-swap',
+            date: '2026-12-02',
+            exerciseConfigId: 'cfg-split-l',
+            repCount: 20,
+            peakForce: 171,
+          }),
+          makeExercise({
+            id: idR,
+            workoutId: 'w-swap',
+            date: '2026-12-02',
+            exerciseConfigId: 'cfg-split-r',
+            repCount: 21,
+            peakForce: 181,
+          }),
+        ],
+        []
+      );
+
+      const ds = await loadDataset();
+      const workout = ds.workoutsById['w-swap'];
+      assert.ok(workout);
+
+      const exFirst = workout.exercises.find((e) => e.id === idL)!;
+      const exSecond = workout.exercises.find((e) => e.id === idR)!;
+      const exChest = workout.exercises.find((e) => e.id === 'ex-chest')!;
+
+      assert.equal(exFirst.exerciseConfigId, 'cfg-split-r');
+      assert.equal(exFirst.exerciseName, 'Split Squat (R)');
+      assert.equal(exFirst.repCount, 20);
+      assert.equal(exFirst.peakForce, 171);
+
+      assert.equal(exSecond.exerciseConfigId, 'cfg-split-l');
+      assert.equal(exSecond.exerciseName, 'Split Squat (L)');
+      assert.equal(exSecond.repCount, 21);
+      assert.equal(exSecond.peakForce, 181);
+
+      assert.equal(exChest.exerciseConfigId, 'cfg-chest');
+      assert.equal(exChest.exerciseName, 'Chest Press');
+    } finally {
+      setStoreForTesting(null);
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

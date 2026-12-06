@@ -9,10 +9,10 @@ A personal, remote [Model Context Protocol (MCP)](https://modelcontextprotocol.i
 - **Built-in Single-User OAuth 2.1 + PKCE + Dynamic Client Registration:** Works out-of-the-box with Gemini Web App Connected Services (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`), plus direct `Authorization: Bearer <MCP_API_KEY>` support for CLI/curl.
 - **8 Analytics Tools:**
   - `get_overview` — date range, frequency, Push/Pull counts, and per-exercise PRs
-  - `list_workouts` — filter by date range and workout type
+  - `list_workouts` — filter by date range and workout type (includes per-exercise `effectiveForce`, `effectiveReps`, and exercise-level notes)
   - `get_workout_details` — full rep-by-rep peak force, mean force, concentric/eccentric split, fullness, and duration breakdown
   - `get_exercise_trends` — progression, early-vs-recent comparison, band breakdown, and PRs
-  - `get_strength_index` — continuous cross-band Asymmetric Trimmed Strength Handicap (best 3 of last 6 sets after dropping unconfirmed >15% high spikes, vs. symmetric rolling 90/180-day baseline) using 40Hz rep-curve physics, full vs. partial reps, concentric/eccentric tempo, and curve fullness
+  - `get_strength_index` — continuous cross-band Asymmetric Trimmed Strength Handicap (best 3 of last 6 sets vs. max(90d, 6 prior sets) baseline) with capped partial-rep credit (`effectiveReps`), `bandReadiness` step-up status, 40Hz rep-curve physics, and notes in `handicapBreakdown`
   - `get_muscle_strength` — Fitbod-style roll-up of trimmed handicap scores into 8 muscle groups (excluding Front Squat), Push / Pull / Legs category scores, Overall X3 Strength Score, and Split Squat L/R symmetry
   - `compare_periods` — side-by-side comparison of two date ranges with median & per-band median `effectiveForce`
   - `sync_workouts` — manual immediate sync

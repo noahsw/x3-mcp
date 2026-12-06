@@ -69,7 +69,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'List X3 Workouts',
       description:
-        'Lists X3 Force workouts with optional date range and workout type filters (e.g. "Push Day", "Pull Day"). Each workout includes duration, heart-rate summary, total force score, and every exercise performed with band, reps, fullReps, peakForce, cross-band effectiveForce (lbs-eq), and totalForceScore — ideal for frequency-vs-strength and monthly discipline analyses.',
+        'Lists X3 Force workouts with optional date range and workout type filters (e.g. "Push Day", "Pull Day"). Each workout includes duration, heart-rate summary, workout note, total force score, and every exercise performed with band, reps, fullReps, partialReps, effectiveReps, peakForce, cross-band effectiveForce, totalForceScore, and exercise-level note (for catching pain/tweak flags in one call).',
       inputSchema: {
         startDate: z
           .string()
@@ -124,19 +124,24 @@ export function createX3McpServer(): McpServer {
           note: w.note || undefined,
           exercises: w.exercises
             .filter((e) => e.repCount > 0)
-            .map((e) => ({
-              id: e.id,
-              name: e.exerciseName,
-              band: e.bandLabel,
-              reps: e.repCount,
-              fullReps: e.fullRepCount ?? e.repCount,
-              partialReps: e.partialRepCount ?? 0,
-              peakForce: e.peakForce,
-              effectiveForce: computeEffectiveForce(e).effectiveForce,
-              totalForceScore: e.totalForceScore,
-              durationSec: e.durationSec,
-              isInaccurate: e.isInaccurate || undefined,
-            })),
+            .map((e) => {
+              const ef = computeEffectiveForce(e);
+              return {
+                id: e.id,
+                name: e.exerciseName,
+                band: e.bandLabel,
+                reps: e.repCount,
+                fullReps: e.fullRepCount ?? e.repCount,
+                partialReps: e.partialRepCount ?? 0,
+                effectiveReps: ef.effectiveReps,
+                peakForce: e.peakForce,
+                effectiveForce: ef.effectiveForce,
+                totalForceScore: e.totalForceScore,
+                durationSec: e.durationSec,
+                note: e.note || undefined,
+                isInaccurate: e.isInaccurate || undefined,
+              };
+            }),
         }));
 
         return {
