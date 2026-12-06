@@ -27,6 +27,43 @@ export interface Dataset {
   workoutsById: Record<string, HydratedWorkout>;
 }
 
+const DEFAULT_TIMEZONE = 'America/Los_Angeles';
+const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getDateFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = dateFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    dateFormatters.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+export function getUserTimeZone(): string {
+  return process.env.USER_TIMEZONE?.trim() || DEFAULT_TIMEZONE;
+}
+
+/**
+ * Formats an ISO timestamp into YYYY-MM-DD in the user's local IANA timezone
+ * (defaults to America/Los_Angeles) so afternoon/evening workouts don't roll
+ * over to the next UTC day when cross-referencing with WHOOP or calendar dates.
+ */
+export function toLocalDateString(isoTimestamp: string, timeZone = getUserTimeZone()): string {
+  if (!isoTimestamp) return '';
+  const ms = Date.parse(isoTimestamp);
+  if (!Number.isFinite(ms)) return isoTimestamp.slice(0, 10);
+  try {
+    return getDateFormatter(timeZone).format(new Date(ms));
+  } catch {
+    return isoTimestamp.slice(0, 10);
+  }
+}
+
 function round(n: number, decimals = 1): number {
   const factor = 10 ** decimals;
   return Math.round(n * factor) / factor;
@@ -85,6 +122,7 @@ export async function loadDataset(
     workoutNameMap[w.id] = cfg?.name ?? fallbackNameFromId(w.workoutConfigId);
   }
 
+  const timeZone = getUserTimeZone();
   const configIdOverrides = buildSwappedConfigIdMap(rawExercises, swappedPairs);
   const exercisesByWorkout: Record<string, HydratedExercise[]> = {};
   const exercises: HydratedExercise[] = Object.values(rawExercises)
@@ -93,6 +131,7 @@ export async function loadDataset(
       const cfg = exerciseConfigs[exerciseConfigId];
       const hydrated: HydratedExercise = {
         ...ex,
+        date: toLocalDateString(ex.createdAt, timeZone),
         exerciseConfigId,
         exerciseName: cfg?.name ?? fallbackNameFromId(exerciseConfigId),
         workoutName: workoutNameMap[ex.workoutId],
@@ -124,6 +163,7 @@ export async function loadDataset(
       const completed = wExercises.filter((e) => e.repCount > 0 && !e.isInaccurate);
       const hydrated: HydratedWorkout = {
         ...w,
+        date: toLocalDateString(w.createdAt, timeZone),
         workoutName: workoutNameMap[w.id] ?? 'Workout',
         exercises: wExercises,
         completedExerciseCount: completed.length,

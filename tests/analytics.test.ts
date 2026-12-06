@@ -14,6 +14,7 @@ import {
   loadDataset,
   matchExerciseName,
   SWAPPED_EXERCISE_PAIRS,
+  toLocalDateString,
   type Dataset,
   type HydratedExercise,
   type HydratedWorkout,
@@ -412,6 +413,15 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
     assert.ok(ms.symmetry);
     assert.equal(ms.symmetry.strongerSide, 'Left');
     assert.ok(ms.symmetry.leftVsRightDiffPct > 0);
+  });
+
+  it('formats workout dates in America/Los_Angeles (avoiding late-afternoon UTC rollover)', () => {
+    // 6:30 PM PST on Dec 4 = 02:30 UTC on Dec 5 -> must remain 2026-12-04 in Pacific time
+    assert.equal(toLocalDateString('2026-12-05T02:30:00.000Z', 'America/Los_Angeles'), '2026-12-04');
+    // 6:30 PM PDT on Jul 4 = 01:30 UTC on Jul 5 -> must remain 2026-07-04 in Pacific time
+    assert.equal(toLocalDateString('2026-07-05T01:30:00.000Z', 'America/Los_Angeles'), '2026-07-04');
+    // Explicit UTC stays on UTC day
+    assert.equal(toLocalDateString('2026-12-05T02:30:00.000Z', 'UTC'), '2026-12-05');
   });
 
   it('supports exercise="all", fuzzy matching, comparePeriods, overview, and trends', () => {
