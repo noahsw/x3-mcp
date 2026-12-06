@@ -92,8 +92,27 @@ function makeDataset(exercises: HydratedExercise[], workoutNotes: Record<string,
 }
 
 describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => {
-  it('stays continuous across band upgrades via effectiveForce and detects tempo shifts', () => {
-    // Heavier working force at solid reps should beat lighter band marathon sets
+  it('stays continuous across band upgrades via 40/60 + r^0.30 effectiveForce and detects tempo shifts', () => {
+    // Verify exact 40/60 + r^0.30 math and ~+6.9% reward for 20 -> 25 reps at equal force
+    const reps20 = computeEffectiveForce({
+      top5AvgPeakForce: 150,
+      peakForce: 150,
+      fullRepAvgMeanForce: 100,
+      fullRepCount: 20,
+      repCount: 20,
+    });
+    const reps25 = computeEffectiveForce({
+      top5AvgPeakForce: 150,
+      peakForce: 150,
+      fullRepAvgMeanForce: 100,
+      fullRepCount: 25,
+      repCount: 25,
+    });
+    assert.equal(reps20.workingForce, 120); // 0.4*150 + 0.6*100 = 120
+    const repGainPct = ((reps25.effectiveForce - reps20.effectiveForce) / reps20.effectiveForce) * 100;
+    assert.ok(repGainPct > 6.5 && repGainPct < 7.3, `Expected ~6.9% rep gain, got ${repGainPct}`);
+
+    // Heavier working force at solid reps still beats lighter band marathon sets (no inversion)
     const lightSet = computeEffectiveForce({
       top5AvgPeakForce: 120,
       peakForce: 120,
@@ -102,9 +121,9 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
       repCount: 30,
     });
     const heavySolid = computeEffectiveForce({
-      top5AvgPeakForce: 140,
-      peakForce: 140,
-      fullRepAvgMeanForce: 90,
+      top5AvgPeakForce: 145,
+      peakForce: 145,
+      fullRepAvgMeanForce: 100,
       fullRepCount: 18,
       repCount: 18,
     });

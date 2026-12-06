@@ -388,9 +388,9 @@ export function computeEffectiveForce(ex: {
 }): { workingForce: number; effectiveForce: number } {
   const top5 = ex.top5AvgPeakForce ?? ex.peakForce;
   const meanForce = ex.fullRepAvgMeanForce ?? top5;
-  const workingForce = round(0.5 * top5 + 0.5 * meanForce, 1);
+  const workingForce = round(0.4 * top5 + 0.6 * meanForce, 1);
   const fullReps = Math.max(1, ex.fullRepCount ?? ex.repCount);
-  const effectiveForce = round(workingForce * Math.pow(fullReps, 0.12), 1);
+  const effectiveForce = round(workingForce * Math.pow(fullReps, 0.3), 1);
   return { workingForce, effectiveForce };
 }
 
@@ -735,7 +735,7 @@ export function buildStrengthIndex(
     excludeNotedSets: Boolean(params.excludeNotedSets),
     methodology: {
       effectiveForce:
-        'Cross-band force-capacity score in lbs-equivalent: workingForce * (fullReps ^ 0.12), where workingForce = 0.5 * top5AvgPeakForce + 0.5 * fullRepAvgMeanForce. Stays continuous across band upgrades and Original -> ParaForce switches.',
+        'Cross-band force-capacity score: workingForce * (fullReps ^ 0.30), where workingForce = 0.40 * top5AvgPeakForce + 0.60 * fullRepAvgMeanForce. Empirically calibrated for smooth cross-band continuity without letting high-rep light bands outscore heavier bands.',
       asymmetricTrimmedHandicap:
         'Golf-handicap + Olympic-trim estimator over the last 6 sets: drops #1 if it exceeds #2 by >15% (unconfirmed spike/glitch), drops the bottom half (fatigued/off-days), and averages the remaining top 3 sets. Applied symmetrically to the prior rolling baseline window so steady-state stays at 100.',
       rollingStrengthIndex: `100 = symmetric trimmed handicap over your prior ${baselineWindowDays}-day baseline window (so technique/equipment upgrades naturally recalibrate).`,
@@ -949,7 +949,7 @@ export function buildMuscleStrength(
       asymmetricTrimmedHandicap:
         'Best 3 of last 6 sets after dropping an unconfirmed #1 high outlier (>15% above #2). Automatically ignores tired/off-days and one-off sensor spikes without discarding healthy lifts from workouts with a single-lift injury note.',
       effectiveForce:
-        'Continuous cross-band workingForce * (fullReps ^ 0.12), where workingForce = 0.5 * top5AvgPeakForce + 0.5 * fullRepAvgMeanForce.',
+        'Continuous cross-band workingForce * (fullReps ^ 0.30), where workingForce = 0.40 * top5AvgPeakForce + 0.60 * fullRepAvgMeanForce.',
       rollup:
         'Exercise scores map into 8 muscle groups (Front Squat excluded) -> averaged into Push, Pull, and Legs -> averaged into Overall X3 Strength Score.',
     },
