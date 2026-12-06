@@ -523,6 +523,52 @@ export function computeTrimmedHandicap<T extends { effectiveForce: number }>(
   return { score, kept, droppedHigh, droppedLow };
 }
 
+export const HANDICAP_WINDOW_SETS = 6;
+export const HANDICAP_KEEP_SETS = 3;
+export const HANDICAP_SPIKE_THRESHOLD = 1.15;
+
+export interface SlidingHandicapResult<T extends { effectiveForce: number }> {
+  score: number;
+  windows: number;
+  /** Sets kept by at least one window, in input order. */
+  kept: T[];
+}
+
+/**
+ * Baseline estimator that applies the exact same best-3-of-6 trimmed handicap used for
+ * current capability to every run of 6 consecutive sets in the baseline pool, then
+ * averages the window scores.
+ *
+ * Why not one handicap over the whole pool: the top 3 of ~30 sets is a far higher order
+ * statistic than the top 3 of 6, so with unchanged strength the index would sit ~3-5%
+ * below 100 (worse with noisier sets) and real gains would be hidden. Averaging equal-size
+ * windows makes the baseline the expected value of the current estimator, so steady state
+ * centers on 100 while still using every set in the 90-day window.
+ */
+export function computeSlidingHandicap<T extends { effectiveForce: number }>(
+  setsChronological: T[],
+  windowSize = HANDICAP_WINDOW_SETS
+): SlidingHandicapResult<T> {
+  const opts = { maxKeep: HANDICAP_KEEP_SETS, spikeThreshold: HANDICAP_SPIKE_THRESHOLD };
+  if (setsChronological.length <= windowSize) {
+    const single = computeTrimmedHandicap(setsChronological, opts);
+    return { score: single.score, windows: single.kept.length > 0 ? 1 : 0, kept: single.kept };
+  }
+  const keptRefs = new Set<T>();
+  let total = 0;
+  const windows = setsChronological.length - windowSize + 1;
+  for (let i = 0; i < windows; i++) {
+    const w = computeTrimmedHandicap(setsChronological.slice(i, i + windowSize), opts);
+    total += w.score;
+    for (const k of w.kept) keptRefs.add(k);
+  }
+  return {
+    score: round(total / windows, 1),
+    windows,
+    kept: setsChronological.filter((x) => keptRefs.has(x)),
+  };
+}
+
 interface HandicapSetRef {
   date: string;
   band: string;
@@ -555,7 +601,7 @@ interface ExerciseContinuousSummary {
   baselineEffectiveForce: number;
   bestEffectiveForce: number;
   bestEffectiveForceDate: string;
-  rollingStrengthIndex: number; // 100 = symmetric trimmed handicap over rolling baseline window
+  rollingStrengthIndex: number; // 100 = current best-3-of-6 equals the sliding best-3-of-6 baseline average
   handicapBreakdown: {
     kept: HandicapSetRef[];
     droppedHigh: HandicapSetRef[];
@@ -604,78 +650,104 @@ function evaluateContinuousExercise(
     : annotated;
   const usable = cleanAll.length > 0 ? cleanAll : annotated;
 
-  // Score each set against its preceding rolling baseline window (symmetric trimmed handicap)
-  const scoredTimeline = annotated.map((item) => {
-    const priorInWindow = usable.filter(
-      (p) => p.ts < item.ts && item.ts - p.ts <= windowMs
+  type Annotated = (typeof annotated)[number];
+
+  // Current capability vs. rolling baseline, as it stands right after the last set in `pool`.
+  const computeIndexAsOf = (pool: Annotated[]) => {
+    const latest = pool[pool.length - 1];
+    // Current capability: best 3 of the last up-to-6 usable sets (dropping an unconfirmed #1 spike)
+    const recentWindow = pool.slice(-Math.min(HANDICAP_WINDOW_SETS, pool.length));
+    const currentHandicap = computeTrimmedHandicap(recentWindow, {
+      maxKeep: HANDICAP_KEEP_SETS,
+      spikeThreshold: HANDICAP_SPIKE_THRESHOLD,
+    });
+
+    // Rolling baseline: max(baselineWindowDays, at least 6 prior sets within maxBackfillMs)
+    // so baseline stays an apples-to-apples best-3-of-6 even across lighter months / travel breaks.
+    const recentStartTs = recentWindow[0].ts;
+    const allPriorWithinMax = pool.filter(
+      (s) => s.ts < recentStartTs && latest.ts - s.ts <= maxBackfillMs
     );
-    const baselineEf =
-      priorInWindow.length > 0
-        ? computeTrimmedHandicap(priorInWindow).score
-        : item.effectiveForce;
+    const priorInWindow = allPriorWithinMax.filter((s) => latest.ts - s.ts <= windowMs);
+
+    let baselinePool: Annotated[];
+    if (priorInWindow.length >= HANDICAP_WINDOW_SETS) {
+      baselinePool = priorInWindow;
+    } else if (allPriorWithinMax.length > 0) {
+      baselinePool = allPriorWithinMax.slice(-Math.min(HANDICAP_WINDOW_SETS, allPriorWithinMax.length));
+    } else {
+      // Very new lift (<7 total sets): compare against sets before latest 3 if available
+      const recent3StartTs = pool[Math.max(0, pool.length - 3)].ts;
+      const priorTo3 = pool.filter(
+        (s) => s.ts < recent3StartTs && latest.ts - s.ts <= maxBackfillMs
+      );
+      baselinePool = priorTo3.length > 0 ? priorTo3 : recentWindow;
+    }
+
+    // Same best-3-of-6 estimator, averaged over every 6-set run in the baseline window.
+    const baselineHandicap = computeSlidingHandicap(baselinePool);
+
+    const currentEffectiveForce = currentHandicap.score || latest.effectiveForce;
+    const baselineEffectiveForce = baselineHandicap.score || currentEffectiveForce;
     const rollingStrengthIndex =
-      baselineEf > 0 ? round((item.effectiveForce / baselineEf) * 100, 1) : 100;
-
+      baselineEffectiveForce > 0
+        ? round((currentEffectiveForce / baselineEffectiveForce) * 100, 1)
+        : 100;
     return {
-      date: item.ex.date,
-      workoutId: item.ex.workoutId,
-      band: item.ex.bandLabel,
+      latest,
+      recentWindow,
+      currentHandicap,
+      baselinePool,
+      baselineHandicap,
+      currentEffectiveForce,
+      baselineEffectiveForce,
       rollingStrengthIndex,
-      effectiveForce: item.effectiveForce,
-      workingForce: item.workingForce,
-      top5AvgPeakForce: item.ex.top5AvgPeakForce ?? item.ex.peakForce,
-      peakForce: item.ex.peakForce,
-      fullRepAvgMeanForce: item.ex.fullRepAvgMeanForce ?? null,
-      fullReps: item.ex.fullRepCount ?? item.ex.repCount,
-      partialReps: item.ex.partialRepCount ?? 0,
-      effectiveReps: item.effectiveReps,
-      totalReps: item.ex.repCount,
-      totalForceScore: item.ex.totalForceScore,
-      avgRepDurationSec: item.ex.avgRepDurationSec,
-      avgConcentricSec: item.ex.avgConcentricSec ?? null,
-      avgEccentricSec: item.ex.avgEccentricSec ?? null,
-      forceFullness: item.ex.fullRepAvgForceFullness ?? null,
-      timeAbove80PctPeakSec: item.ex.avgTimeAbove80PctPeakSec ?? null,
-      exerciseNote: item.exerciseNote || undefined,
-      workoutNote: item.workoutNote || undefined,
     };
-  });
+  };
 
-  // Current capability: Asymmetric Trimmed Handicap on the last up-to-6 usable sets (best up to 3, dropping unconfirmed #1 spike)
-  const latestItem = usable[usable.length - 1];
-  const recentWindow = usable.slice(-Math.min(6, usable.length));
-  const currentHandicap = computeTrimmedHandicap(recentWindow, { maxKeep: 3, spikeThreshold: 1.15 });
+  // Per-set timeline: rollingStrengthIndex is the index as it stood right after each set,
+  // computed exactly like the summary (so the final point equals the summary value).
+  // Only built when requested; it is O(n^2) and discarded for "all"/muscle roll-ups.
+  const scoredTimeline = options.includeSets
+    ? annotated.map((item) => {
+        const pool = usable.filter((p) => p.ts <= item.ts);
+        const rollingStrengthIndex = pool.length > 0 ? computeIndexAsOf(pool).rollingStrengthIndex : null;
+        return {
+          date: item.ex.date,
+          workoutId: item.ex.workoutId,
+          band: item.ex.bandLabel,
+          rollingStrengthIndex,
+          effectiveForce: item.effectiveForce,
+          workingForce: item.workingForce,
+          top5AvgPeakForce: item.ex.top5AvgPeakForce ?? item.ex.peakForce,
+          peakForce: item.ex.peakForce,
+          fullRepAvgMeanForce: item.ex.fullRepAvgMeanForce ?? null,
+          fullReps: item.ex.fullRepCount ?? item.ex.repCount,
+          partialReps: item.ex.partialRepCount ?? 0,
+          effectiveReps: item.effectiveReps,
+          totalReps: item.ex.repCount,
+          totalForceScore: item.ex.totalForceScore,
+          avgRepDurationSec: item.ex.avgRepDurationSec,
+          avgConcentricSec: item.ex.avgConcentricSec ?? null,
+          avgEccentricSec: item.ex.avgEccentricSec ?? null,
+          forceFullness: item.ex.fullRepAvgForceFullness ?? null,
+          timeAbove80PctPeakSec: item.ex.avgTimeAbove80PctPeakSec ?? null,
+          exerciseNote: item.exerciseNote || undefined,
+          workoutNote: item.workoutNote || undefined,
+        };
+      })
+    : undefined;
 
-  // Rolling baseline: max(baselineWindowDays, at least 6 prior sets within maxBackfillMs)
-  // so baseline stays an apples-to-apples best-3-of-6 even across lighter months / travel breaks.
-  const recentStartTs = recentWindow[0].ts;
-  const allPriorWithinMax = usable.filter(
-    (s) => s.ts < recentStartTs && latestItem.ts - s.ts <= maxBackfillMs
-  );
-  const priorInWindow = allPriorWithinMax.filter((s) => latestItem.ts - s.ts <= windowMs);
-
-  let baselinePool: typeof annotated;
-  if (priorInWindow.length >= 6) {
-    baselinePool = priorInWindow;
-  } else if (allPriorWithinMax.length > 0) {
-    baselinePool = allPriorWithinMax.slice(-Math.min(6, allPriorWithinMax.length));
-  } else {
-    // Very new lift (<7 total sets): compare against sets before latest 3 if available
-    const recent3StartTs = usable[Math.max(0, usable.length - 3)].ts;
-    const priorTo3 = usable.filter(
-      (s) => s.ts < recent3StartTs && latestItem.ts - s.ts <= maxBackfillMs
-    );
-    baselinePool = priorTo3.length > 0 ? priorTo3 : recentWindow;
-  }
-
-  const baselineHandicap = computeTrimmedHandicap(baselinePool, { maxKeep: 3, spikeThreshold: 1.15 });
-
-  const currentEffectiveForce = currentHandicap.score || latestItem.effectiveForce;
-  const baselineEffectiveForce = baselineHandicap.score || currentEffectiveForce;
-  const rollingStrengthIndex =
-    baselineEffectiveForce > 0
-      ? round((currentEffectiveForce / baselineEffectiveForce) * 100, 1)
-      : 100;
+  const {
+    latest: latestItem,
+    recentWindow,
+    currentHandicap,
+    baselinePool,
+    baselineHandicap,
+    currentEffectiveForce,
+    baselineEffectiveForce,
+    rollingStrengthIndex,
+  } = computeIndexAsOf(usable);
 
   const bestItem = usable.reduce(
     (best, cur) => (cur.effectiveForce > best.effectiveForce ? cur : best),
@@ -758,7 +830,7 @@ function evaluateContinuousExercise(
 
   return {
     summary,
-    timeline: options.includeSets ? scoredTimeline : undefined,
+    timeline: scoredTimeline,
   };
 }
 
@@ -862,7 +934,7 @@ export function buildStrengthIndex(
       effectiveForce:
         'Cross-band force-capacity score: workingForce * (effectiveReps ^ 0.30), where workingForce = 0.40 * top5AvgPeakForce + 0.60 * fullRepAvgMeanForce and effectiveReps = fullReps + 0.35 * min(partialReps, 6). Smooth across band upgrades while giving capped credit for true X3 failure partials.',
       asymmetricTrimmedHandicap:
-        'Golf-handicap + Olympic-trim estimator over the last 6 sets: drops #1 if >15% above #2 (unconfirmed spike), drops the bottom half (off-days), and averages the top 3. Baseline uses max(baselineWindowDays, at least 6 prior sets up to 2x window) with the same best-3-of-6 trimmed handicap.',
+        'Golf-handicap + Olympic-trim estimator over the last 6 sets: drops #1 if >15% above #2 (unconfirmed spike), drops the bottom half (off-days), and averages the top 3. Baseline uses max(baselineWindowDays, at least 6 prior sets up to 2x window) and averages the same best-3-of-6 trimmed handicap over every run of 6 consecutive baseline sets, so unchanged strength centers on 100. Per-set rollingStrengthIndex in sets[] is the index as it stood right after that set.',
       bandReadiness:
         'ready_to_step_up when >=2 of last 3 sets on the current band hit >=28 full reps; heavy_build when recent same-band avg fullReps <15; in_range otherwise.',
       noteHandling:
@@ -1071,7 +1143,7 @@ export function buildMuscleStrength(
     symmetry,
     exercises: exerciseSummaries.sort((a, b) => b.rollingStrengthIndex - a.rollingStrengthIndex),
     methodology: {
-      scale: `100 = symmetric best-3-of-6 trimmed handicap over max(${baselineWindowDays}d, at least 6 prior sets) across each lift.`,
+      scale: `100 = current best-3-of-6 trimmed handicap equals the average best-3-of-6 handicap across every 6-set run in max(${baselineWindowDays}d, at least 6 prior sets) for each lift.`,
       asymmetricTrimmedHandicap:
         'Best 3 of last 6 sets after dropping an unconfirmed #1 high outlier (>15% above #2). Automatically ignores tired/off-days and one-off sensor spikes without discarding healthy lifts from workouts with a single-lift injury note.',
       effectiveForce:

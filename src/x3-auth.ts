@@ -1,10 +1,17 @@
 import { metric } from '@vercel/functions';
-import { getStore } from './store.js';
+import { acquireLock, type DataStore, getStore } from './store.js';
 import type { X3AuthTokens } from './types.js';
 
 const AUTH0_TOKEN_URL = 'https://auth.jaquishbiomedical.com/oauth/token';
 const DEFAULT_CLIENT_ID = 'TW5gsB8G2AAJD7nYlQuX5lgEs6fdtGvl';
 const EXPIRY_BUFFER_MS = 5 * 60 * 1000; // refresh 5 minutes before expiry
+const AUTH0_TIMEOUT_MS = 10_000;
+const REFRESH_LOCK_NAME = 'x3-auth-refresh';
+// Must comfortably exceed one Auth0 round trip (AUTH0_TIMEOUT_MS) plus the store write.
+const REFRESH_LOCK_TTL_MS = 25_000;
+const REFRESH_LOCK_WAIT_MS = 12_000;
+
+type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 function decodeJwtExpMs(token: string): number {
   try {
@@ -38,11 +45,18 @@ async function seedTokensFromEnv(): Promise<X3AuthTokens | null> {
   return tokens;
 }
 
-export async function refreshX3Token(currentRefreshToken?: string): Promise<X3AuthTokens> {
-  const store = getStore();
-  const stored = await store.getAuthTokens();
-  const refreshToken =
-    currentRefreshToken || stored?.refreshToken || process.env.X3_REFRESH_TOKEN?.trim();
+/**
+ * Exchanges the refresh token with Auth0. Must only be called while holding the
+ * refresh lock (see getValidX3AccessToken): Auth0 rotates refresh tokens, and two
+ * concurrent exchanges of the same token can trip reuse detection and revoke the
+ * entire token family, locking the server out until tokens are re-captured.
+ */
+async function refreshX3Token(
+  store: DataStore,
+  currentRefreshToken: string | undefined,
+  fetchImpl: FetchLike
+): Promise<X3AuthTokens> {
+  const refreshToken = currentRefreshToken || process.env.X3_REFRESH_TOKEN?.trim();
 
   if (!refreshToken) {
     throw new Error(
@@ -54,7 +68,7 @@ export async function refreshX3Token(currentRefreshToken?: string): Promise<X3Au
   const startedAt = performance.now();
 
   try {
-    const res = await fetch(AUTH0_TOKEN_URL, {
+    const res = await fetchImpl(AUTH0_TOKEN_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -66,6 +80,7 @@ export async function refreshX3Token(currentRefreshToken?: string): Promise<X3Au
         client_id: clientId,
         refresh_token: refreshToken,
       }),
+      signal: AbortSignal.timeout(AUTH0_TIMEOUT_MS),
     });
 
     if (!res.ok) {
@@ -104,8 +119,7 @@ export async function refreshX3Token(currentRefreshToken?: string): Promise<X3Au
   }
 }
 
-export async function getValidX3AccessToken(forceRefresh = false): Promise<string> {
-  const store = getStore();
+async function loadTokens(store: DataStore): Promise<X3AuthTokens> {
   let tokens = await store.getAuthTokens();
 
   if (!tokens) {
@@ -133,10 +147,47 @@ export async function getValidX3AccessToken(forceRefresh = false): Promise<strin
     }
   }
 
-  const isExpired = !tokens.accessToken || Date.now() >= tokens.expiresAt - EXPIRY_BUFFER_MS;
-  if (forceRefresh || isExpired) {
-    tokens = await refreshX3Token(tokens.refreshToken);
+  return tokens;
+}
+
+function needsRefresh(tokens: X3AuthTokens, rejectedToken?: string): boolean {
+  if (!tokens.accessToken) return true;
+  if (rejectedToken && tokens.accessToken === rejectedToken) return true;
+  return Date.now() >= tokens.expiresAt - EXPIRY_BUFFER_MS;
+}
+
+export interface GetAccessTokenOptions {
+  /**
+   * An access token the X3 API just rejected with 401. A refresh happens only if the
+   * stored token is still this one; if another invocation already refreshed, its new
+   * token is returned instead of rotating the refresh token a second time.
+   */
+  rejectedToken?: string;
+  /** Optional fetch implementation for the Auth0 call (tests). */
+  fetchImpl?: FetchLike;
+}
+
+export async function getValidX3AccessToken(options: GetAccessTokenOptions = {}): Promise<string> {
+  const store = getStore();
+  const tokens = await loadTokens(store);
+  if (!needsRefresh(tokens, options.rejectedToken)) {
+    return tokens.accessToken;
   }
 
-  return tokens.accessToken;
+  // Serialize refreshes across concurrent tool calls / serverless invocations.
+  const lock = await acquireLock(store, REFRESH_LOCK_NAME, REFRESH_LOCK_TTL_MS, REFRESH_LOCK_WAIT_MS);
+  if (!lock) {
+    throw new Error('Timed out waiting for a concurrent X3 token refresh to finish. Please retry.');
+  }
+  try {
+    // Re-read under the lock: whoever held it before us may already have refreshed.
+    const current = await loadTokens(store);
+    if (!needsRefresh(current, options.rejectedToken)) {
+      return current.accessToken;
+    }
+    const refreshed = await refreshX3Token(store, current.refreshToken, options.fetchImpl ?? fetch);
+    return refreshed.accessToken;
+  } finally {
+    await store.releaseLock(REFRESH_LOCK_NAME, lock).catch(() => {});
+  }
 }

@@ -1,5 +1,5 @@
 import { metric } from '@vercel/functions';
-import { getStore } from './store.js';
+import { acquireLock, getStore } from './store.js';
 import type {
   BandEntry,
   CompactExercise,
@@ -23,6 +23,7 @@ const DEFAULT_CURSOR: SyncCursor = {
 const SYNC_TABLES: SyncTable[] = ['exerciseConfig', 'workoutConfig', 'workout', 'exercise'];
 const AUTO_CHECK_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes
 const FETCH_TIMEOUT_MS = 10_000;
+const SYNC_LOCK_NAME = 'x3-sync';
 const MAX_EXISTING_DELETES_PER_SYNC: Record<SyncTable, number> = {
   exerciseConfig: 5,
   workoutConfig: 5,
@@ -69,9 +70,8 @@ function validateChangesPage(raw: unknown): GetChangesResponse {
 }
 
 async function x3Fetch<T>(path: string, body?: unknown, fetchImpl: FetchLike = fetch): Promise<T> {
-  const attempt = async (forceRefresh: boolean): Promise<Response> => {
-    const token = await getValidX3AccessToken(forceRefresh);
-    return fetchImpl(`${SYNC_BASE_URL}${path}`, {
+  const send = (token: string): Promise<Response> =>
+    fetchImpl(`${SYNC_BASE_URL}${path}`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -82,11 +82,13 @@ async function x3Fetch<T>(path: string, body?: unknown, fetchImpl: FetchLike = f
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
-  };
 
-  let res = await attempt(false);
+  let token = await getValidX3AccessToken();
+  let res = await send(token);
   if (res.status === 401) {
-    res = await attempt(true);
+    // Only refresh if nobody else has replaced the rejected token in the meantime.
+    token = await getValidX3AccessToken({ rejectedToken: token });
+    res = await send(token);
   }
   if (!res.ok) {
     const text = await res.text();
@@ -353,6 +355,8 @@ export interface SyncResult {
   pagesFetched: number;
   remainingByTable: Partial<Record<SyncTable, number>>;
   durationMs: number;
+  /** True when another invocation held the sync lock, so this call did nothing. */
+  alreadyRunning?: boolean;
 }
 
 export interface SyncOptions {
@@ -364,33 +368,55 @@ export interface SyncOptions {
   pageLimit?: number;
   /** Optional custom fetch implementation (used in unit tests) */
   fetchImpl?: FetchLike;
+  /** How long to wait for a concurrent sync to finish before giving up (default 0: don't wait) */
+  lockWaitMs?: number;
 }
 
+function emptyTableCounts(): Record<SyncTable, number> {
+  return { exerciseConfig: 0, workoutConfig: 0, workout: 0, exercise: 0 };
+}
+
+/**
+ * Runs one sync at a time across concurrent tool calls and serverless invocations,
+ * so parallel tool calls never fan out parallel requests to X3 or race on cursors.
+ */
 export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult> {
-  const startedAt = performance.now();
   const store = getStore();
   const timeBudgetMs = options.timeBudgetMs ?? 45_000;
+  // The budget is checked between pages, so allow for one in-flight page plus a token refresh.
+  const lockTtlMs = timeBudgetMs + 3 * FETCH_TIMEOUT_MS;
+  const lock = await acquireLock(store, SYNC_LOCK_NAME, lockTtlMs, options.lockWaitMs ?? 0);
+  if (!lock) {
+    metric('x3.sync.completed', 1, { outcome: 'already_running' });
+    return {
+      synced: false,
+      complete: false,
+      upserted: emptyTableCounts(),
+      deleted: emptyTableCounts(),
+      blockedDeletes: emptyTableCounts(),
+      skippedDowngrades: 0,
+      pagesFetched: 0,
+      remainingByTable: {},
+      durationMs: 0,
+      alreadyRunning: true,
+    };
+  }
+  try {
+    return await runSync(options, timeBudgetMs);
+  } finally {
+    await store.releaseLock(SYNC_LOCK_NAME, lock).catch(() => {});
+  }
+}
+
+async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<SyncResult> {
+  const startedAt = performance.now();
+  const store = getStore();
   const pageLimit = options.pageLimit ?? 50;
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  const upserted: Record<SyncTable, number> = {
-    exerciseConfig: 0,
-    workoutConfig: 0,
-    workout: 0,
-    exercise: 0,
-  };
-  const deleted: Record<SyncTable, number> = {
-    exerciseConfig: 0,
-    workoutConfig: 0,
-    workout: 0,
-    exercise: 0,
-  };
-  const blockedDeletes: Record<SyncTable, number> = {
-    exerciseConfig: 0,
-    workoutConfig: 0,
-    workout: 0,
-    exercise: 0,
-  };
+  const upserted = emptyTableCounts();
+  const deleted = emptyTableCounts();
+  const blockedDeletes = emptyTableCounts();
   let skippedDowngrades = 0;
   const remainingByTable: Partial<Record<SyncTable, number>> = {};
   let pagesFetched = 0;
@@ -608,6 +634,7 @@ export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult>
 export async function ensureFreshData(): Promise<{
   synced: boolean;
   complete: boolean;
+  inProgress?: boolean;
   error?: string;
 }> {
   const store = getStore();
@@ -620,7 +647,15 @@ export async function ensureFreshData(): Promise<{
   }
 
   try {
-    const res = await syncWithX3({ timeBudgetMs: 12_000 });
+    // With cached data, never block on another invocation's sync: serve the cache.
+    // With an empty cache there is nothing to serve, so wait for the in-flight backfill.
+    const res = await syncWithX3({ timeBudgetMs: 12_000, lockWaitMs: hasAnyData ? 0 : 20_000 });
+    if (res.alreadyRunning) {
+      if (!hasAnyData) {
+        throw new Error('Initial X3 sync is still running in another request. Please retry shortly.');
+      }
+      return { synced: false, complete: false, inProgress: true };
+    }
     return { synced: res.synced, complete: res.complete };
   } catch (err) {
     // If we already have cached workouts, serve them gracefully and surface the warning

@@ -525,12 +525,11 @@ export function registerOAuthRoutes(app: Hono): void {
         );
       }
 
-      const record = await store.getOAuthCode(code);
+      // Atomic get-and-delete: exactly one concurrent redemption can ever receive the record.
+      const record = await store.consumeOAuthCode(code);
       if (!record) {
         return c.json({ error: 'invalid_grant', error_description: 'Invalid or expired code' }, 400);
       }
-      // Single-use code
-      await store.deleteOAuthCode(code);
 
       if (record.clientId !== clientId) {
         return c.json({ error: 'invalid_grant', error_description: 'client_id mismatch' }, 400);
@@ -566,16 +565,19 @@ export function registerOAuthRoutes(app: Hono): void {
         );
       }
 
-      // Single-use refresh token rotation for jti-tracked tokens
-      if (verified.jti) {
-        const active = await store.hasRefreshTokenJti(verified.jti);
-        if (!active) {
-          return c.json(
-            { error: 'invalid_grant', error_description: 'Refresh token already used or revoked' },
-            400
-          );
-        }
-        await store.deleteRefreshTokenJti(verified.jti);
+      if (!verified.jti) {
+        return c.json({ error: 'invalid_grant', error_description: 'Refresh token is not rotatable' }, 400);
+      }
+
+      // Single-use rotation: the atomic delete lets exactly one concurrent caller through.
+      const consumed = await store.consumeRefreshTokenJti(verified.jti);
+      if (!consumed) {
+        // Deliberately no family-wide revocation on replay: a client retrying after a lost
+        // response would otherwise be logged out. The replayed token is simply rejected.
+        return c.json(
+          { error: 'invalid_grant', error_description: 'Refresh token already used or revoked' },
+          400
+        );
       }
 
       return c.json(await issueTokenPair(verified.cid, verified.scope));

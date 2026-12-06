@@ -69,7 +69,9 @@ Instead of a raw average of your last few workouts (where one tired day drags do
    - Every response includes `handicapBreakdown` (`kept`, `droppedHigh`, `droppedLow`) so you can see exactly which sets counted.
 2. **Symmetric Rolling Baseline (`100` = Your Baseline):**
    - Compares your current handicap against a **rolling lookback window** of **`max(baselineWindowDays, at least 6 prior sets)`** (default `90` days, configurable to e.g. `180` days; capped at `2×` window for backfill across lighter training months or travel).
-   - Uses the **exact same best-3-of-6 trimmed handicap** on the baseline window so steady-state stays centered at **`100.0`** (`> 100` = genuinely stronger than your prior 3-month capability).
+   - Applies the **exact same best-3-of-6 trimmed handicap** to **every run of 6 consecutive sets** in the baseline window and averages those scores, so steady-state stays centered at **`100.0`** (`> 100` = genuinely stronger than your prior 3-month capability).
+   - **Why a sliding average instead of one best-3 over the whole window?** At 2–3 sessions per lift per week, a 90-day window holds ~30 sets. The best 3 of 30 is a much higher bar than the best 3 of your last 6, so the index would read ~97 (or ~95 with noisier sets) even when nothing changed, and a real +10% gain over 3 months would show as ~100. Averaging equal-size 6-set windows makes the baseline the expected value of the current estimator while still using every set in the window.
+   - In `get_strength_index` set-by-set output, each set's `rollingStrengthIndex` is the index **as it stood right after that set** (the last point equals the headline value), so you can chart how your index evolved.
    - **Why rolling instead of Day 1?** If you change how you perform a lift (e.g., switching from hand-held calf raises to a squat belt, changing tricep press grip/angle, or adding deadlift straps), older mechanics naturally age out instead of distorting your score forever.
 3. **Exercise Notes vs. Workout Notes:**
    - Because the trimmed handicap already filters out off-days automatically, `excludeNotedSets` defaults to **`false`**.
@@ -124,7 +126,7 @@ Computed per exercise from your latest up-to-3 sets on the current band:
 - **Respectful, Minimal-Load X3 API Usage:**
   - **Strictly read-only & single-user:** Uses your own authenticated session to read only your own workout history (`/get-hashes-v2` and `/get-changes`)—it never writes, mutates, or deletes anything on X3's servers, and is designed as a personal instance (not a multi-user scraper or shared service).
   - **Hash-first caching with cooldown:** Checks a tiny (~400-byte) `/get-hashes-v2` fingerprint at most once every **2 minutes** (`AUTO_CHECK_COOLDOWN_MS`), and **only on-demand** when you ask a question—no background polling loops. If hashes haven't changed, **zero** workout data is fetched and all queries run directly against your Upstash Redis cache.
-  - **Incremental cursor sync, strictly sequential:** After a one-time initial backfill (~10–15 sequential pages), syncing a newly completed workout only pulls the 1–2 delta records since your saved cursor—essentially the same minimal footprint as opening the X3 Force app on your phone. Requests are strictly sequential (never parallel fan-out).
+  - **Incremental cursor sync, strictly sequential:** After a one-time initial backfill (~10–15 sequential pages), syncing a newly completed workout only pulls the 1–2 delta records since your saved cursor—essentially the same minimal footprint as opening the X3 Force app on your phone. Requests are strictly sequential (never parallel fan-out): a Redis lock ensures only one sync runs at a time even when an assistant fires several tool calls in parallel, and another lock serializes Auth0 token refreshes so a rotating refresh token is never exchanged twice.
 - **Non-Destructive Cloud Sync (`src/x3-sync.ts`):**
   - Strictly **merge-only** (`HSET` per record ID; never wipes Redis hashes).
   - **10s HTTP timeout + graceful fallback:** If `sync.jbcapp.com` is down or hangs, queries immediately serve your cached Upstash Redis history.
@@ -133,7 +135,7 @@ Computed per exercise from your latest up-to-3 sets on the current band:
   - **No-downgrade guard:** Prevents a corrupt `0`-rep cloud payload from overwriting an existing cached exercise with recorded reps.
 - **Security Hardening (`src/oauth.ts`, `src/store.ts`, `server.ts`):**
   - Built-in single-user **OAuth 2.1 + PKCE S256 + Dynamic Client Registration** (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`), plus direct `Authorization: Bearer <MCP_API_KEY>` support.
-  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id`/`https://` redirect URI validation, single-use auth codes & refresh token rotation, IP-based Redis rate limiting, and optional `MCP_DISABLE_DCR=true` to freeze client registration once connected.
+  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id`/`https://` redirect URI validation, atomic single-use auth codes & refresh token rotation (a replayed refresh token is rejected without revoking the rest of the session), IP-based Redis rate limiting, and optional `MCP_DISABLE_DCR=true` to freeze client registration once connected.
   - Upstream X3 Auth0 tokens (`x3:auth`) are encrypted at rest in Redis with **AES-256-GCM** (HKDF key derived from `MCP_API_KEY`) and auto-refresh on demand whenever the 30-day access token nears expiry.
   - All Redis keys are namespaced under `x3:*`, so this server can safely share a free Upstash Redis database alongside other personal MCP servers.
 
@@ -159,7 +161,7 @@ X3 Force does not publish a public developer API, so you pull your initial Auth0
 
 ```bash
 npm run typecheck        # TypeScript strict check
-npm test                 # 21 unit tests (physics, analytics, security, sync safety)
+npm test                 # 34 unit tests (physics, analytics, baseline centering, security, sync safety, concurrency)
 npm run test:sync        # syncs full workout history into .local-cache (or Upstash if configured)
 npm run test:mcp         # end-to-end OAuth 2.1 + PKCE + MCP smoke test
 npm run dev              # runs local server on http://localhost:3456
