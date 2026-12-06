@@ -12,9 +12,9 @@ A personal, remote [Model Context Protocol (MCP)](https://modelcontextprotocol.i
   - `list_workouts` — filter by date range and workout type
   - `get_workout_details` — full rep-by-rep peak force, mean force, concentric/eccentric split, fullness, and duration breakdown
   - `get_exercise_trends` — progression, early-vs-recent comparison, band breakdown, and PRs
-  - `get_strength_index` — continuous cross-band Strength Index (`effectiveForce` + rolling 90/180-day baseline) using 40Hz rep-curve physics, full vs. partial reps, concentric/eccentric tempo, and curve fullness
-  - `get_muscle_strength` — Fitbod-style roll-up into 8 muscle groups (excluding Front Squat), Push / Pull / Legs category scores, Overall X3 Strength Score, and Split Squat L/R symmetry
-  - `compare_periods` — side-by-side comparison of two date ranges
+  - `get_strength_index` — continuous cross-band Asymmetric Trimmed Strength Handicap (best 3 of last 6 sets after dropping unconfirmed >15% high spikes, vs. symmetric rolling 90/180-day baseline) using 40Hz rep-curve physics, full vs. partial reps, concentric/eccentric tempo, and curve fullness
+  - `get_muscle_strength` — Fitbod-style roll-up of trimmed handicap scores into 8 muscle groups (excluding Front Squat), Push / Pull / Legs category scores, Overall X3 Strength Score, and Split Squat L/R symmetry
+  - `compare_periods` — side-by-side comparison of two date ranges with median & per-band median `effectiveForce`
   - `sync_workouts` — manual immediate sync
 
 ## Local Testing

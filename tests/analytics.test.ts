@@ -7,6 +7,7 @@ import {
   buildStrengthIndex,
   comparePeriods,
   computeEffectiveForce,
+  computeTrimmedHandicap,
   matchExerciseName,
   type Dataset,
   type HydratedExercise,
@@ -230,27 +231,71 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
     assert.equal(calf.rollingStrengthIndex, 100);
   });
 
-  it('excludes both exercise-noted and workout-noted injury sets when excludeNotedSets=true', () => {
+  it('trims unconfirmed >15% high spikes and low off-days, and confirms a new level once hit twice', () => {
+    // 1 unconfirmed spike (140 vs #2=105 -> +33% > 15%) + 2 low off-days (75, 68)
+    const spiked = computeTrimmedHandicap(
+      [
+        { effectiveForce: 140, date: '2026-11-17' },
+        { effectiveForce: 105, date: '2026-11-30' },
+        { effectiveForce: 100, date: '2026-11-25' },
+        { effectiveForce: 95, date: '2026-11-19' },
+        { effectiveForce: 75, date: '2026-12-04' },
+        { effectiveForce: 68, date: '2026-11-09' },
+      ],
+      { maxKeep: 3 }
+    );
+    assert.equal(spiked.droppedHigh.length, 1);
+    assert.equal(spiked.droppedHigh[0].effectiveForce, 140);
+    assert.deepEqual(
+      spiked.kept.map((s) => s.effectiveForce),
+      [105, 100, 95]
+    );
+    assert.equal(spiked.score, 100);
+    assert.deepEqual(
+      spiked.droppedLow.map((s) => s.effectiveForce),
+      [75, 68]
+    );
+
+    // Once hit twice (173 & 167 -> only +3.6% apart), high-side trim confirms the new level!
+    const confirmed = computeTrimmedHandicap(
+      [
+        { effectiveForce: 173, date: '2026-12-02' },
+        { effectiveForce: 167, date: '2026-11-28' },
+        { effectiveForce: 148, date: '2026-11-06' },
+        { effectiveForce: 135, date: '2026-11-18' },
+        { effectiveForce: 131, date: '2026-11-23' },
+        { effectiveForce: 127, date: '2026-11-13' },
+      ],
+      { maxKeep: 3 }
+    );
+    assert.equal(confirmed.droppedHigh.length, 0);
+    assert.deepEqual(
+      confirmed.kept.map((s) => s.effectiveForce),
+      [173, 167, 148]
+    );
+  });
+
+  it('excludes only exercise-specific notes when excludeNotedSets=true, preserving unrelated lifts from workouts with a workoutNote', () => {
     const sets = [
-      makeExercise({ id: 's1', workoutId: 'w1', date: '2026-10-01', top5AvgPeakForce: 150, fullRepAvgMeanForce: 90, fullRepCount: 16 }),
-      makeExercise({ id: 's2', workoutId: 'w2', date: '2026-10-10', top5AvgPeakForce: 150, fullRepAvgMeanForce: 90, fullRepCount: 16 }),
-      makeExercise({ id: 's3', workoutId: 'w3', date: '2026-10-20', top5AvgPeakForce: 155, fullRepAvgMeanForce: 94, fullRepCount: 17 }),
-      makeExercise({ id: 's4', workoutId: 'w4', date: '2026-10-30', top5AvgPeakForce: 160, fullRepAvgMeanForce: 96, fullRepCount: 18 }),
-      makeExercise({ id: 's5', workoutId: 'w5', date: '2026-11-05', top5AvgPeakForce: 80, fullRepAvgMeanForce: 45, fullRepCount: 5 }),
+      makeExercise({ id: 's1', workoutId: 'w1', date: '2026-10-01', top5AvgPeakForce: 140, fullRepAvgMeanForce: 84, fullRepCount: 16 }),
+      makeExercise({ id: 's2', workoutId: 'w2', date: '2026-10-10', top5AvgPeakForce: 140, fullRepAvgMeanForce: 84, fullRepCount: 16 }),
+      makeExercise({ id: 's3', workoutId: 'w3', date: '2026-10-20', top5AvgPeakForce: 145, fullRepAvgMeanForce: 87, fullRepCount: 17 }),
+      // Healthy Chest Press from a workout where a toe tweak was noted at workout level -> must NOT be dropped!
+      makeExercise({ id: 's4', workoutId: 'w4', date: '2026-11-28', top5AvgPeakForce: 165, fullRepAvgMeanForce: 100, fullRepCount: 15 }),
+      makeExercise({ id: 's5', workoutId: 'w5', date: '2026-12-02', top5AvgPeakForce: 170, fullRepAvgMeanForce: 102, fullRepCount: 16 }),
+      // Exercise-specific injury note -> excluded when excludeNotedSets=true
+      makeExercise({ id: 's6', workoutId: 'w6', date: '2026-12-04', top5AvgPeakForce: 80, fullRepAvgMeanForce: 45, fullRepCount: 5, note: 'Wrist pain during chest press' }),
     ];
 
-    const dataset = makeDataset(sets, { w5: 'Stopped early due to wrist pain' });
-    const included = buildStrengthIndex(dataset, { exercise: 'Chest Press', excludeNotedSets: false });
+    const dataset = makeDataset(sets, { w4: 'Had to protect my right toe on L split squats' });
     const excluded = buildStrengthIndex(dataset, { exercise: 'Chest Press', excludeNotedSets: true });
-
-    assert.ok('exercises' in included && included.exercises);
     assert.ok('exercises' in excluded && excluded.exercises);
-
-    assert.ok(
-      excluded.exercises[0].continuous.rollingStrengthIndex >
-        included.exercises[0].continuous.rollingStrengthIndex
-    );
-    assert.equal(excluded.exercises[0].sets![4].note, 'Stopped early due to wrist pain');
+    const cp = excluded.exercises[0];
+    // Nov 28 (s4) was preserved so it confirms Dec 2 (s5) — no false high-drop!
+    assert.equal(cp.continuous.handicapBreakdown.droppedHigh.length, 0);
+    assert.ok(cp.continuous.handicapBreakdown.kept.some((s) => s.date === '2026-11-28'));
+    assert.equal(cp.sets![3].workoutNote, 'Had to protect my right toe on L split squats');
+    assert.equal(cp.sets![5].exerciseNote, 'Wrist pain during chest press');
   });
 
   it('rolls up Muscle Strength, Push/Pull/Legs, Overall Score, and L/R symmetry while excluding Front Squat', () => {
@@ -311,8 +356,9 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
       { startDate: '2026-02-01', endDate: '2026-02-28', label: 'Feb' }
     );
     assert.equal(cmp.exerciseDeltasBvsA[0].avgPeakForceDelta, 20);
-    assert.ok(cmp.periodB.byExercise['Chest Press'].avgEffectiveForce > 0);
-    assert.equal(typeof cmp.exerciseDeltasBvsA[0].avgEffectiveForceDelta, 'number');
+    assert.ok(cmp.periodB.byExercise['Chest Press'].medianEffectiveForce > 0);
+    assert.ok(cmp.periodB.byExercise['Chest Press'].byBand.length === 1);
+    assert.equal(typeof cmp.exerciseDeltasBvsA[0].medianEffectiveForceDelta, 'number');
 
     const ov = buildOverview(ds, '2026-02-12T20:00:00.000Z');
     assert.equal(ov.totalWorkouts, 3);

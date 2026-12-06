@@ -228,9 +228,9 @@ export function createX3McpServer(): McpServer {
   server.registerTool(
     'get_strength_index',
     {
-      title: 'Get Continuous Cross-Band Strength Index',
+      title: 'Get Asymmetric Trimmed Strength Handicap',
       description:
-        'Computes a continuous, cross-band X3 Strength Index (effectiveForce in lbs-equivalent + rolling baseline index) that stays continuous across band upgrades and Original -> ParaForce switches, using 40Hz rep-curve physics (top5AvgPeakForce, fullRepAvgMeanForce, full vs. partial reps, concentric/eccentric tempo split, and forceFullness). Compares recent sets against a rolling lookback window (default 90 days; pass 180 for 6 months) so technique changes naturally recalibrate.',
+        'Computes a continuous, cross-band X3 Strength Handicap (effectiveForce in lbs-equivalent + rolling baseline index) using an Asymmetric Trimmed Handicap over the last 6 sets (drops #1 if >15% above #2 as an unconfirmed spike/glitch, drops the bottom half of off-days, averages the top 3; applied symmetrically to the rolling baseline). Stays continuous across band upgrades and Original -> ParaForce switches, and returns handicapBreakdown (kept, droppedHigh, droppedLow). Leave excludeNotedSets=false (default) so workout-level notes about one lift never discard healthy lifts from the same session.',
       inputSchema: {
         exercise: z
           .string()
@@ -260,7 +260,9 @@ export function createX3McpServer(): McpServer {
         excludeNotedSets: z
           .boolean()
           .default(false)
-          .describe('Set true to exclude sets with exercise/workout notes (e.g. pain/injury tweaks) from baseline and trend averages'),
+          .describe(
+            'Defaults to false (recommended: the trimmed handicap already drops off-days automatically). When true, excludes ONLY sets with an exercise-specific note—never whole-workout notes—so an injury note on one lift never discards unrelated healthy lifts from the same workout. Workout notes remain visible in workoutNote for context.'
+          ),
         includeInaccurate: z
           .boolean()
           .default(false)
@@ -297,9 +299,9 @@ export function createX3McpServer(): McpServer {
   server.registerTool(
     'get_muscle_strength',
     {
-      title: 'Get Fitbod-Style Muscle & Overall Strength Score',
+      title: 'Get Fitbod-Style Muscle & Overall Strength Handicap',
       description:
-        'Rolls continuous cross-band exercise strength scores (vs. a rolling 90-day or 180-day baseline) into 8 muscle groups (Chest, Triceps, Shoulders, Back, Biceps, Quads, Posterior Chain, Calves — excluding Front Squat), Push / Pull / Legs category scores, an Overall X3 Strength Score, and Split Squat Left vs. Right symmetry.',
+        'Rolls continuous Asymmetric Trimmed Strength Handicap scores (best 3 of last 6 sets after dropping unconfirmed >15% high spikes, vs. symmetric rolling 90d/180d baseline) into 8 muscle groups (Chest, Triceps, Shoulders, Back, Biceps, Quads, Posterior Chain, Calves — excluding Front Squat), Push / Pull / Legs category scores, an Overall X3 Strength Score, and Split Squat L vs. R symmetry. Defaults to excludeNotedSets=false so the trimmed handicap handles off-days automatically without discarding healthy lifts from workouts that have a single-lift injury note.',
       inputSchema: {
         baselineWindowDays: z
           .number()
@@ -310,8 +312,10 @@ export function createX3McpServer(): McpServer {
           .describe('Rolling baseline window in days (default 90 = 3 months; e.g. 180 = 6 months)'),
         excludeNotedSets: z
           .boolean()
-          .default(true)
-          .describe('Exclude sets with exercise/workout notes (e.g. pain/injury tweaks) from scores (default true)'),
+          .default(false)
+          .describe(
+            'Defaults to false (recommended: trimmed handicap drops off-days automatically). When true, excludes only sets with exercise-specific notes—never whole-workout notes—so one injured lift never drops healthy lifts from the same workout.'
+          ),
         includeInaccurate: z
           .boolean()
           .default(false)
@@ -338,7 +342,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'Compare Two Training Periods',
       description:
-        'Compares workout frequency, total force volume, and per-exercise peak force & total force score across two date ranges (e.g. this month vs. last month, or Q1 vs. Q2).',
+        'Compares workout frequency, total force volume, and per-exercise median & mean effectiveForce (overall and broken down by exact band in byBand) across two date ranges (e.g. Oct vs. Nov-Dec). Prefer medianEffectiveForce and per-band medians for small-sample monthly comparisons (3-8 sets/month).',
       inputSchema: {
         periodAStart: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('Baseline period start (YYYY-MM-DD)'),
         periodAEnd: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('Baseline period end (YYYY-MM-DD)'),

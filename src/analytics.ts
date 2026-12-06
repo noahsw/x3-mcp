@@ -399,6 +399,61 @@ function avgNums(nums: Array<number | undefined | null>, decimals = 2): number |
   return round(valid.reduce((a, b) => a + b, 0) / valid.length, decimals);
 }
 
+function median(nums: number[], decimals = 1): number {
+  if (nums.length === 0) return 0;
+  const sorted = nums.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const val = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  return round(val, decimals);
+}
+
+export interface TrimmedHandicapResult<T extends { effectiveForce: number }> {
+  score: number;
+  kept: T[];
+  droppedHigh: T[];
+  droppedLow: T[];
+}
+
+/**
+ * Asymmetric Trimmed "Strength Handicap" estimator:
+ * 1. Sorts sets descending by effectiveForce.
+ * 2. High-side guard: if >= 3 sets and #1 exceeds #2 by >15% (unconfirmed spike/glitch),
+ *    drops #1 into droppedHigh. Once you hit a new level twice, it confirms automatically.
+ * 3. Low-side golf trim: keeps top half (capped at maxKeep, e.g. best 3 of last 6),
+ *    automatically dropping fatigued/off-day sets into droppedLow.
+ */
+export function computeTrimmedHandicap<T extends { effectiveForce: number }>(
+  sets: T[],
+  options: { maxKeep?: number; spikeThreshold?: number } = {}
+): TrimmedHandicapResult<T> {
+  const spikeThreshold = options.spikeThreshold ?? 1.15;
+  if (sets.length === 0) {
+    return { score: 0, kept: [], droppedHigh: [], droppedLow: [] };
+  }
+  const sorted = sets.slice().sort((a, b) => b.effectiveForce - a.effectiveForce);
+  const droppedHigh: T[] = [];
+  let pool = sorted;
+  if (pool.length >= 3 && pool[0].effectiveForce > pool[1].effectiveForce * spikeThreshold) {
+    droppedHigh.push(pool[0]);
+    pool = pool.slice(1);
+  }
+  const half = Math.max(1, Math.ceil(pool.length / 2));
+  const keepCount = options.maxKeep ? Math.min(options.maxKeep, half) : half;
+  const kept = pool.slice(0, keepCount);
+  const droppedLow = pool.slice(keepCount);
+  const score = round(
+    kept.reduce((sum, s) => sum + s.effectiveForce, 0) / kept.length,
+    1
+  );
+  return { score, kept, droppedHigh, droppedLow };
+}
+
+interface HandicapSetRef {
+  date: string;
+  band: string;
+  effectiveForce: number;
+}
+
 interface ExerciseContinuousSummary {
   exerciseName: string;
   totalSets: number;
@@ -406,13 +461,20 @@ interface ExerciseContinuousSummary {
   latestDate: string;
   latestBand: string;
   baselineWindowDays: number;
-  currentSetsUsed: number;
-  baselineSetsUsed: number;
+  currentWindowSets: number;
+  currentSetsKept: number;
+  baselineWindowSets: number;
+  baselineSetsKept: number;
   currentEffectiveForce: number;
   baselineEffectiveForce: number;
   bestEffectiveForce: number;
   bestEffectiveForceDate: string;
-  rollingStrengthIndex: number; // 100 = rolling baseline window
+  rollingStrengthIndex: number; // 100 = symmetric trimmed handicap over rolling baseline window
+  handicapBreakdown: {
+    kept: HandicapSetRef[];
+    droppedHigh: HandicapSetRef[];
+    droppedLow: HandicapSetRef[];
+  };
   currentWorkingForce: number;
   currentTop5PeakForce: number;
   currentMeanForce: number | null;
@@ -434,28 +496,34 @@ function evaluateContinuousExercise(
 
   const annotated = setsChronological.map((ex) => {
     const workoutNote = dataset.workoutsById[ex.workoutId]?.note?.trim() || '';
-    const exNote = ex.note?.trim() || '';
-    const combinedNote = [exNote, workoutNote].filter(Boolean).join(' | ');
+    const exerciseNote = ex.note?.trim() || '';
     const { workingForce, effectiveForce } = computeEffectiveForce(ex);
     return {
       ex,
       ts: Date.parse(ex.createdAt),
-      note: combinedNote,
+      exerciseNote,
+      workoutNote,
       workingForce,
       effectiveForce,
     };
   });
 
-  const cleanAll = options.excludeNotedSets ? annotated.filter((s) => !s.note) : annotated;
+  // Only exclude exercise-specific notes when excludeNotedSets=true so a workout-level note
+  // (e.g. a toe tweak on Split Squats) never discards unrelated healthy lifts from the same session.
+  const cleanAll = options.excludeNotedSets
+    ? annotated.filter((s) => !s.exerciseNote)
+    : annotated;
   const usable = cleanAll.length > 0 ? cleanAll : annotated;
 
-  // Score each set against its preceding rolling baseline window (continuous across band switches!)
+  // Score each set against its preceding rolling baseline window (symmetric trimmed handicap)
   const scoredTimeline = annotated.map((item) => {
     const priorInWindow = usable.filter(
       (p) => p.ts < item.ts && item.ts - p.ts <= windowMs
     );
     const baselineEf =
-      avgNums(priorInWindow.map((p) => p.effectiveForce), 1) ?? item.effectiveForce;
+      priorInWindow.length > 0
+        ? computeTrimmedHandicap(priorInWindow).score
+        : item.effectiveForce;
     const rollingStrengthIndex =
       baselineEf > 0 ? round((item.effectiveForce / baselineEf) * 100, 1) : 100;
 
@@ -478,28 +546,32 @@ function evaluateContinuousExercise(
       avgEccentricSec: item.ex.avgEccentricSec ?? null,
       forceFullness: item.ex.fullRepAvgForceFullness ?? null,
       timeAbove80PctPeakSec: item.ex.avgTimeAbove80PctPeakSec ?? null,
-      note: item.note || undefined,
+      exerciseNote: item.exerciseNote || undefined,
+      workoutNote: item.workoutNote || undefined,
     };
   });
 
-  // Current strength = latest up to 3 clean sets; Rolling baseline = prior clean sets within baselineWindowDays
+  // Current capability: Asymmetric Trimmed Handicap on the last up-to-6 usable sets (best up to 3, dropping unconfirmed #1 spike)
   const latestItem = usable[usable.length - 1];
-  const recentCount = Math.min(3, usable.length);
-  const recentSlice = usable.slice(-recentCount);
-  const recentStartTs = recentSlice[0].ts;
+  const recentWindow = usable.slice(-Math.min(6, usable.length));
+  const currentHandicap = computeTrimmedHandicap(recentWindow, { maxKeep: 3, spikeThreshold: 1.15 });
 
-  const priorWindowSlice = usable.filter(
+  // Rolling baseline: symmetric trimmed handicap over prior sets within baselineWindowDays
+  const recentStartTs = recentWindow[0].ts;
+  let priorWindow = usable.filter(
     (s) => s.ts < recentStartTs && latestItem.ts - s.ts <= windowMs
   );
-  // If all recent sets are the only sets inside the window (e.g. <4 sets total), fall back to earliest set(s) in window
-  const fallbackWindowSlice = usable.filter((s) => latestItem.ts - s.ts <= windowMs);
-  const baselineSlice =
-    priorWindowSlice.length > 0
-      ? priorWindowSlice
-      : fallbackWindowSlice.slice(0, Math.max(1, fallbackWindowSlice.length - 1));
+  if (priorWindow.length < 3) {
+    const recent3StartTs = usable[Math.max(0, usable.length - 3)].ts;
+    priorWindow = usable.filter(
+      (s) => s.ts < recent3StartTs && latestItem.ts - s.ts <= windowMs
+    );
+  }
+  const baselinePool = priorWindow.length > 0 ? priorWindow : recentWindow;
+  const baselineHandicap = computeTrimmedHandicap(baselinePool, { spikeThreshold: 1.15 });
 
-  const currentEffectiveForce = avgNums(recentSlice.map((s) => s.effectiveForce), 1) ?? latestItem.effectiveForce;
-  const baselineEffectiveForce = avgNums(baselineSlice.map((s) => s.effectiveForce), 1) ?? currentEffectiveForce;
+  const currentEffectiveForce = currentHandicap.score || latestItem.effectiveForce;
+  const baselineEffectiveForce = baselineHandicap.score || currentEffectiveForce;
   const rollingStrengthIndex =
     baselineEffectiveForce > 0
       ? round((currentEffectiveForce / baselineEffectiveForce) * 100, 1)
@@ -510,35 +582,50 @@ function evaluateContinuousExercise(
     usable[0]
   );
 
-  const baselineTempo = avgNums(baselineSlice.map((s) => s.ex.avgRepDurationSec), 2);
-  const recentTempo = avgNums(recentSlice.map((s) => s.ex.avgRepDurationSec), 2);
+  const keptSets = currentHandicap.kept;
+  const baselineTempo = avgNums(baselineHandicap.kept.map((s) => s.ex.avgRepDurationSec), 2);
+  const recentTempo = avgNums(keptSets.map((s) => s.ex.avgRepDurationSec), 2);
   const tempoDeltaSec =
     baselineTempo !== null && recentTempo !== null ? round(recentTempo - baselineTempo, 2) : null;
+
+  const toRef = (s: (typeof annotated)[number]): HandicapSetRef => ({
+    date: s.ex.date,
+    band: s.ex.bandLabel,
+    effectiveForce: s.effectiveForce,
+  });
 
   const summary: ExerciseContinuousSummary = {
     exerciseName: latestItem.ex.exerciseName,
     totalSets: annotated.length,
-    notedSetCount: annotated.filter((s) => Boolean(s.note)).length,
+    notedSetCount: annotated.filter((s) => Boolean(s.exerciseNote || s.workoutNote)).length,
     latestDate: latestItem.ex.date,
     latestBand: latestItem.ex.bandLabel,
     baselineWindowDays: options.baselineWindowDays,
-    currentSetsUsed: recentSlice.length,
-    baselineSetsUsed: baselineSlice.length,
+    currentWindowSets: recentWindow.length,
+    currentSetsKept: keptSets.length,
+    baselineWindowSets: baselinePool.length,
+    baselineSetsKept: baselineHandicap.kept.length,
     currentEffectiveForce,
     baselineEffectiveForce,
     bestEffectiveForce: bestItem.effectiveForce,
     bestEffectiveForceDate: bestItem.ex.date,
     rollingStrengthIndex,
-    currentWorkingForce: avgNums(recentSlice.map((s) => s.workingForce), 1) ?? latestItem.workingForce,
+    handicapBreakdown: {
+      kept: keptSets.map(toRef),
+      droppedHigh: currentHandicap.droppedHigh.map(toRef),
+      droppedLow: currentHandicap.droppedLow.map(toRef),
+    },
+    currentWorkingForce: avgNums(keptSets.map((s) => s.workingForce), 1) ?? latestItem.workingForce,
     currentTop5PeakForce:
-      avgNums(recentSlice.map((s) => s.ex.top5AvgPeakForce ?? s.ex.peakForce), 1) ??
+      avgNums(keptSets.map((s) => s.ex.top5AvgPeakForce ?? s.ex.peakForce), 1) ??
       (latestItem.ex.top5AvgPeakForce ?? latestItem.ex.peakForce),
-    currentMeanForce: avgNums(recentSlice.map((s) => s.ex.fullRepAvgMeanForce), 1),
-    currentFullReps: avgNums(recentSlice.map((s) => s.ex.fullRepCount ?? s.ex.repCount), 1) ?? latestItem.ex.repCount,
-    currentPartialReps: avgNums(recentSlice.map((s) => s.ex.partialRepCount ?? 0), 1) ?? 0,
-    currentConcentricSec: avgNums(recentSlice.map((s) => s.ex.avgConcentricSec), 2),
-    currentEccentricSec: avgNums(recentSlice.map((s) => s.ex.avgEccentricSec), 2),
-    currentForceFullness: avgNums(recentSlice.map((s) => s.ex.fullRepAvgForceFullness), 3),
+    currentMeanForce: avgNums(keptSets.map((s) => s.ex.fullRepAvgMeanForce), 1),
+    currentFullReps:
+      avgNums(keptSets.map((s) => s.ex.fullRepCount ?? s.ex.repCount), 1) ?? latestItem.ex.repCount,
+    currentPartialReps: avgNums(keptSets.map((s) => s.ex.partialRepCount ?? 0), 1) ?? 0,
+    currentConcentricSec: avgNums(keptSets.map((s) => s.ex.avgConcentricSec), 2),
+    currentEccentricSec: avgNums(keptSets.map((s) => s.ex.avgEccentricSec), 2),
+    currentForceFullness: avgNums(keptSets.map((s) => s.ex.fullRepAvgForceFullness), 3),
     tempoDeltaSec,
     tempoShiftDetected: tempoDeltaSec !== null && Math.abs(tempoDeltaSec) >= 0.5,
   };
@@ -648,9 +735,11 @@ export function buildStrengthIndex(
     methodology: {
       effectiveForce:
         'Cross-band force-capacity score in lbs-equivalent: workingForce * (fullReps ^ 0.12), where workingForce = 0.5 * top5AvgPeakForce + 0.5 * fullRepAvgMeanForce. Stays continuous across band upgrades and Original -> ParaForce switches.',
-      rollingStrengthIndex: `100 = rolling baseline mean effectiveForce of clean sets in the prior ${baselineWindowDays} days (so technique/equipment changes like belt calves, tricep pushdowns, or wrist straps naturally recalibrate instead of locking to Day 1 forever).`,
-      fullVsPartialReps:
-        'Full reps reach >= 85% of top5AvgPeakForce; diminishing-range partials are tracked separately so extra partials never drag down strength.',
+      asymmetricTrimmedHandicap:
+        'Golf-handicap + Olympic-trim estimator over the last 6 sets: drops #1 if it exceeds #2 by >15% (unconfirmed spike/glitch), drops the bottom half (fatigued/off-days), and averages the remaining top 3 sets. Applied symmetrically to the prior rolling baseline window so steady-state stays at 100.',
+      rollingStrengthIndex: `100 = symmetric trimmed handicap over your prior ${baselineWindowDays}-day baseline window (so technique/equipment upgrades naturally recalibrate).`,
+      noteHandling:
+        'Because the trimmed handicap already drops off-days automatically, excludeNotedSets defaults to false. When true, only exercise-specific notes are excluded (never whole-workout notes) so an injury on one lift never discards unrelated lifts from the same workout.',
     },
     exercises,
   };
@@ -740,7 +829,7 @@ export function buildMuscleStrength(
   } = {}
 ) {
   const baselineWindowDays = params.baselineWindowDays ?? 90;
-  const excludeNotedSets = params.excludeNotedSets ?? true;
+  const excludeNotedSets = params.excludeNotedSets ?? false;
 
   // Group completed sets by exerciseName, explicitly excluding Front Squat
   const byExercise = new Map<string, HydratedExercise[]>();
@@ -855,7 +944,9 @@ export function buildMuscleStrength(
     symmetry,
     exercises: exerciseSummaries.sort((a, b) => b.rollingStrengthIndex - a.rollingStrengthIndex),
     methodology: {
-      scale: `100 = your rolling ${baselineWindowDays}-day baseline across each lift (uncapped upward; >100 = stronger than your prior ${baselineWindowDays}-day average, <100 = dip/fatigue).`,
+      scale: `100 = symmetric trimmed handicap over your prior ${baselineWindowDays}-day baseline across each lift (uncapped upward; >100 = stronger than prior ${baselineWindowDays}-day capability).`,
+      asymmetricTrimmedHandicap:
+        'Best 3 of last 6 sets after dropping an unconfirmed #1 high outlier (>15% above #2). Automatically ignores tired/off-days and one-off sensor spikes without discarding healthy lifts from workouts with a single-lift injury note.',
       effectiveForce:
         'Continuous cross-band workingForce * (fullReps ^ 0.12), where workingForce = 0.5 * top5AvgPeakForce + 0.5 * fullRepAvgMeanForce.',
       rollup:
@@ -885,12 +976,22 @@ export function comparePeriods(
       string,
       {
         sets: number;
+        medianEffectiveForce: number;
+        avgEffectiveForce: number;
+        medianPeakForce: number;
         avgPeakForce: number;
         maxPeakForce: number;
-        avgEffectiveForce: number;
         avgTotalForceScore: number;
         avgReps: number;
         avgFullReps: number;
+        byBand: Array<{
+          band: string;
+          sets: number;
+          medianEffectiveForce: number;
+          avgEffectiveForce: number;
+          medianPeakForce: number;
+          medianFullReps: number;
+        }>;
       }
     > = {};
 
@@ -903,11 +1004,35 @@ export function comparePeriods(
 
     for (const [name, list] of grouped.entries()) {
       const efs = list.map((b) => computeEffectiveForce(b).effectiveForce);
+      const peaks = list.map((b) => b.peakForce);
+
+      const bandMap = new Map<string, HydratedExercise[]>();
+      for (const s of list) {
+        const arr = bandMap.get(s.bandLabel) ?? [];
+        arr.push(s);
+        bandMap.set(s.bandLabel, arr);
+      }
+      const byBand = Array.from(bandMap.entries())
+        .map(([band, bList]) => {
+          const bEfs = bList.map((b) => computeEffectiveForce(b).effectiveForce);
+          return {
+            band,
+            sets: bList.length,
+            medianEffectiveForce: median(bEfs, 1),
+            avgEffectiveForce: round(bEfs.reduce((a, b) => a + b, 0) / bEfs.length, 1),
+            medianPeakForce: median(bList.map((b) => b.peakForce), 1),
+            medianFullReps: median(bList.map((b) => b.fullRepCount ?? b.repCount), 1),
+          };
+        })
+        .sort((a, b) => b.sets - a.sets);
+
       byExercise[name] = {
         sets: list.length,
-        avgPeakForce: round(list.reduce((a, b) => a + b.peakForce, 0) / list.length, 1),
-        maxPeakForce: Math.max(...list.map((b) => b.peakForce)),
+        medianEffectiveForce: median(efs, 1),
         avgEffectiveForce: round(efs.reduce((a, b) => a + b, 0) / efs.length, 1),
+        medianPeakForce: median(peaks, 1),
+        avgPeakForce: round(peaks.reduce((a, b) => a + b, 0) / peaks.length, 1),
+        maxPeakForce: Math.max(...peaks),
         avgTotalForceScore: round(
           list.reduce((a, b) => a + b.totalForceScore, 0) / list.length,
           2
@@ -917,6 +1042,7 @@ export function comparePeriods(
           list.reduce((a, b) => a + (b.fullRepCount ?? b.repCount), 0) / list.length,
           1
         ),
+        byBand,
       };
     }
 
@@ -970,8 +1096,11 @@ export function comparePeriods(
         oldVal > 0 ? round(((newVal - oldVal) / oldVal) * 100, 1) : null;
       return {
         exercise: name,
+        medianEffectiveForceDelta: round(eb.medianEffectiveForce - ea.medianEffectiveForce, 1),
+        medianEffectiveForcePct: pct(ea.medianEffectiveForce, eb.medianEffectiveForce),
         avgEffectiveForceDelta: round(eb.avgEffectiveForce - ea.avgEffectiveForce, 1),
         avgEffectiveForcePct: pct(ea.avgEffectiveForce, eb.avgEffectiveForce),
+        medianPeakForceDelta: round(eb.medianPeakForce - ea.medianPeakForce, 1),
         avgPeakForceDelta: round(eb.avgPeakForce - ea.avgPeakForce, 1),
         avgPeakForcePct: pct(ea.avgPeakForce, eb.avgPeakForce),
         avgTotalForceScoreDelta: round(eb.avgTotalForceScore - ea.avgTotalForceScore, 2),
