@@ -132,7 +132,7 @@ Computed per exercise from your latest up-to-3 sets on the current band:
   - Strictly **merge-only** (`HSET` per record ID; never wipes Redis hashes).
   - **10s HTTP timeout + graceful fallback:** If `sync.jbcapp.com` is down or hangs, queries immediately serve your cached Upstash Redis history.
   - **Strict response validation:** Rejects `5xx`, empty `{}`, or malformed upstream payloads before touching Redis or sync cursors.
-  - **Mass-delete circuit breaker:** Automatically blocks delete tombstones if an upstream glitch attempts to delete **> 3 existing cached workouts** or **> 15 existing exercises** in one sync.
+  - **Mass-delete circuit breaker:** Automatically blocks delete tombstones if an upstream glitch attempts to delete **> 3 existing cached workouts** or **> 15 existing exercises** in one sync. Blocked deletes aren't dropped: they're saved as *pending deletes* (the records stay cached), every tool response reports them under `syncStatus.pendingDeletes`, and you decide with `list_blocked_deletes` and `resolve_blocked_deletes` (`apply` if you really deleted those workouts in the X3 app, `keep` if it was a glitch). A pending delete clears itself if X3 later sends the record again or deletes it within the limit.
   - **No-downgrade guard:** Prevents a corrupt `0`-rep cloud payload from overwriting an existing cached exercise with recorded reps.
 - **Security Hardening (`src/oauth.ts`, `src/store.ts`, `server.ts`):**
   - Built-in single-user **OAuth 2.1 + PKCE S256 + Dynamic Client Registration** (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`), plus direct `Authorization: Bearer <MCP_API_KEY>` support.
@@ -162,7 +162,7 @@ X3 Force does not publish a public developer API, so you pull your initial Auth0
 
 ```bash
 npm run typecheck        # TypeScript strict check
-npm test                 # 54 unit tests (physics, analytics, baseline centering, workout vs. typical, security, auth hardening, sync safety, concurrency, key rotation)
+npm test                 # 60 unit tests (physics, analytics, baseline centering, workout vs. typical, security, auth hardening, sync safety, concurrency, key rotation)
 npm run test:sync        # syncs full workout history into .local-cache (or Upstash if configured)
 npm run test:mcp         # end-to-end OAuth 2.1 + PKCE + MCP smoke test
 npm run dev              # runs local server on http://localhost:3456

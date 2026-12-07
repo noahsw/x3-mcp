@@ -1,6 +1,7 @@
 import { metric } from '@vercel/functions';
 import { acquireLock, getStore } from './store.js';
 import type {
+  PendingDeletes,
   BandEntry,
   CompactExercise,
   CompactRep,
@@ -351,6 +352,11 @@ export interface SyncResult {
   upserted: Record<SyncTable, number>;
   deleted: Record<SyncTable, number>;
   blockedDeletes: Record<SyncTable, number>;
+  /**
+   * Deletes held back by the mass-delete guard (this sync or earlier ones) that are still
+   * waiting for the user to confirm (resolve_blocked_deletes). Their records stay in the cache.
+   */
+  pendingDeletes: Partial<Record<SyncTable, number>>;
   skippedDowngrades: number;
   pagesFetched: number;
   remainingByTable: Partial<Record<SyncTable, number>>;
@@ -376,6 +382,15 @@ function emptyTableCounts(): Record<SyncTable, number> {
   return { exerciseConfig: 0, workoutConfig: 0, workout: 0, exercise: 0 };
 }
 
+function countPending(pending: PendingDeletes): Partial<Record<SyncTable, number>> {
+  const counts: Partial<Record<SyncTable, number>> = {};
+  for (const table of SYNC_TABLES) {
+    const n = Object.keys(pending[table] ?? {}).length;
+    if (n > 0) counts[table] = n;
+  }
+  return counts;
+}
+
 /**
  * Runs one sync at a time across concurrent tool calls and serverless invocations,
  * so parallel tool calls never fan out parallel requests to X3 or race on cursors.
@@ -394,6 +409,7 @@ export async function syncWithX3(options: SyncOptions = {}): Promise<SyncResult>
       upserted: emptyTableCounts(),
       deleted: emptyTableCounts(),
       blockedDeletes: emptyTableCounts(),
+      pendingDeletes: {},
       skippedDowngrades: 0,
       pagesFetched: 0,
       remainingByTable: {},
@@ -451,6 +467,7 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
         upserted,
         deleted,
         blockedDeletes,
+        pendingDeletes: meta.pendingDeleteCounts ?? {},
         skippedDowngrades,
         pagesFetched: 0,
         remainingByTable,
@@ -481,6 +498,22 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
       workoutConfig: new Set(Object.keys(existingWorkoutConfigs)),
       workout: new Set(Object.keys(existingWorkouts)),
       exercise: new Set(Object.keys(existingExercises)),
+    };
+
+    // Deletes the guard blocks are recorded here instead of being dropped: the cursor still
+    // moves past them (holding it would freeze every later change on the table), so this list
+    // is the only record that X3 asked for them. Saved before each cursor checkpoint.
+    const pending = await store.getPendingDeletes();
+    let pendingDirty = false;
+    const unmarkPending = (table: SyncTable, ids: Iterable<string>) => {
+      const forTable = pending[table];
+      if (!forTable) return;
+      for (const id of ids) {
+        if (id in forTable) {
+          delete forTable[id];
+          pendingDirty = true;
+        }
+      }
     };
 
     let complete = true;
@@ -534,13 +567,24 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
         let safeDeletes: string[] = [];
         if (deleted[table] + existingTargeted.length > maxAllowed) {
           blockedDeletes[table] += existingTargeted.length;
+          const forTable = (pending[table] ??= {});
+          const blockedAt = new Date().toISOString();
+          for (const id of existingTargeted) forTable[id] ??= blockedAt;
+          pendingDirty ||= existingTargeted.length > 0;
           console.error(
-            `X3 sync safety guard blocked ${existingTargeted.length} delete(s) on ${table} (limit ${maxAllowed})`
+            `X3 sync safety guard blocked ${existingTargeted.length} delete(s) on ${table} (limit ${maxAllowed}); ` +
+              'kept as pending deletes for the user to confirm'
           );
         } else {
           safeDeletes = existingTargeted;
           for (const id of safeDeletes) existingIdSets[table].delete(id);
+          unmarkPending(table, safeDeletes);
         }
+        // A record X3 sends again (updated or restored) is evidently not deleted
+        unmarkPending(
+          table,
+          rawUpdates.map((u) => u.id).filter((id): id is string => typeof id === 'string')
+        );
 
         if (table === 'exerciseConfig') {
           await store.upsertExerciseConfigs(rawUpdates.map(toCompactExerciseConfig), safeDeletes);
@@ -596,7 +640,14 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
           remainingByTable[table] = page.remaining;
         }
 
-        // Persist checkpoint only after valid data has been merged safely
+        // Persist checkpoint only after valid data has been merged safely. Pending deletes go
+        // first: if we crashed between the two writes, the cursor must not have moved past
+        // deletes that were never recorded.
+        if (pendingDirty) {
+          await store.setPendingDeletes(pending);
+          pendingDirty = false;
+        }
+        workingMeta.pendingDeleteCounts = countPending(pending);
         workingMeta.lastCheckedAt = new Date().toISOString();
         workingMeta.lastSyncedAt = workingMeta.lastCheckedAt;
         await store.setSyncMeta(workingMeta);
@@ -615,6 +666,7 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
       upserted,
       deleted,
       blockedDeletes,
+      pendingDeletes: countPending(pending),
       skippedDowngrades,
       pagesFetched,
       remainingByTable,
@@ -627,23 +679,169 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
   }
 }
 
+export interface PendingDeleteEntry {
+  table: SyncTable;
+  id: string;
+  blockedAt: string;
+  /** What the record is, so the user can recognise it; null if it is no longer in the cache. */
+  summary: Record<string, unknown> | null;
+}
+
+/** Lists deletes the mass-delete guard held back, with enough detail to decide on each. */
+export async function listPendingDeletes(): Promise<PendingDeleteEntry[]> {
+  const store = getStore();
+  const pending = await store.getPendingDeletes();
+  const counts = countPending(pending);
+  if (Object.keys(counts).length === 0) return [];
+
+  const [exerciseConfigs, workoutConfigs, workouts, exercises] = await Promise.all([
+    counts.exerciseConfig || counts.exercise ? store.getExerciseConfigs() : Promise.resolve({} as Record<string, ExerciseConfig>),
+    counts.workoutConfig || counts.workout ? store.getWorkoutConfigs() : Promise.resolve({} as Record<string, WorkoutConfig>),
+    counts.workout ? store.getWorkouts() : Promise.resolve({} as Record<string, CompactWorkout>),
+    counts.exercise ? store.getExercises() : Promise.resolve({} as Record<string, CompactExercise>),
+  ]);
+
+  const summarize = (table: SyncTable, id: string): Record<string, unknown> | null => {
+    if (table === 'workout') {
+      const w = workouts[id];
+      return w
+        ? {
+            date: w.date,
+            workoutName: workoutConfigs[w.workoutConfigId]?.name ?? null,
+            exerciseCount: w.exerciseIds.length,
+            activeDurationSec: w.activeDurationSec,
+            note: w.note || undefined,
+          }
+        : null;
+    }
+    if (table === 'exercise') {
+      const e = exercises[id];
+      return e
+        ? {
+            date: e.date,
+            exerciseName: exerciseConfigs[e.exerciseConfigId]?.name ?? null,
+            band: e.bandLabel,
+            reps: e.repCount,
+            peakForce: e.peakForce,
+            workoutId: e.workoutId,
+          }
+        : null;
+    }
+    const cfg = table === 'exerciseConfig' ? exerciseConfigs[id] : workoutConfigs[id];
+    return cfg ? { name: cfg.name } : null;
+  };
+
+  return SYNC_TABLES.flatMap((table) =>
+    Object.entries(pending[table] ?? {})
+      .map(([id, blockedAt]) => ({ table, id, blockedAt, summary: summarize(table, id) }))
+      .sort((a, b) => a.blockedAt.localeCompare(b.blockedAt))
+  );
+}
+
+export interface ResolvePendingDeletesResult {
+  action: 'apply' | 'keep';
+  resolved: Partial<Record<SyncTable, number>>;
+  /** Requested ids that weren't pending (already resolved, or never blocked). */
+  notPending: string[];
+  remaining: Partial<Record<SyncTable, number>>;
+}
+
 /**
- * Ensures cached data is reasonably fresh without hammering sync.jbcapp.com
- * on rapid multi-tool turns. If the cache is empty, triggers an initial sync.
+ * Settles pending deletes. "apply" removes the records from the cache, as the sync would
+ * have; "keep" leaves them and forgets the delete. Defaults to every pending delete, or only
+ * `ids` / one `table` when given. Holds the sync lock so it can't interleave with a sync.
  */
-export async function ensureFreshData(): Promise<{
+export async function resolvePendingDeletes(options: {
+  action: 'apply' | 'keep';
+  table?: SyncTable;
+  ids?: string[];
+}): Promise<ResolvePendingDeletesResult> {
+  const store = getStore();
+  const lock = await acquireLock(store, SYNC_LOCK_NAME, 60_000, 20_000);
+  if (!lock) throw new Error('A sync is still running. Please retry in a moment.');
+  try {
+    const pending = await store.getPendingDeletes();
+    const requested = options.ids ? new Set(options.ids) : null;
+    const resolved: Partial<Record<SyncTable, number>> = {};
+    const matched = new Set<string>();
+
+    for (const table of SYNC_TABLES) {
+      if (options.table && options.table !== table) continue;
+      const forTable = pending[table];
+      if (!forTable) continue;
+      const ids = Object.keys(forTable).filter((id) => !requested || requested.has(id));
+      if (ids.length === 0) continue;
+
+      if (options.action === 'apply') {
+        if (table === 'exerciseConfig') await store.upsertExerciseConfigs([], ids);
+        else if (table === 'workoutConfig') await store.upsertWorkoutConfigs([], ids);
+        else if (table === 'workout') await store.upsertWorkouts([], ids);
+        else {
+          await store.upsertExercises([], ids);
+          await store.upsertExerciseReps([], ids);
+        }
+      }
+      for (const id of ids) {
+        delete forTable[id];
+        matched.add(id);
+      }
+      resolved[table] = ids.length;
+    }
+
+    await store.setPendingDeletes(pending);
+    const meta = await store.getSyncMeta();
+    meta.pendingDeleteCounts = countPending(pending);
+    await store.setSyncMeta(meta);
+
+    return {
+      action: options.action,
+      resolved,
+      notPending: requested ? [...requested].filter((id) => !matched.has(id)) : [],
+      remaining: meta.pendingDeleteCounts,
+    };
+  } finally {
+    await store.releaseLock(SYNC_LOCK_NAME, lock).catch(() => {});
+  }
+}
+
+export interface FreshnessStatus {
   synced: boolean;
   complete: boolean;
   inProgress?: boolean;
   error?: string;
-}> {
+  /** Present only when deletes are awaiting the user's decision. */
+  pendingDeletes?: Partial<Record<SyncTable, number>>;
+  pendingDeletesNote?: string;
+}
+
+function withPendingDeletes(
+  status: FreshnessStatus,
+  counts: Partial<Record<SyncTable, number>> | undefined
+): FreshnessStatus {
+  if (!counts || Object.keys(counts).length === 0) return status;
+  const total = Object.values(counts).reduce((a, b) => a + (b ?? 0), 0);
+  return {
+    ...status,
+    pendingDeletes: counts,
+    pendingDeletesNote:
+      `X3 asked to delete ${total} cached record(s), more than the sync's mass-delete safety limit allows at once, ` +
+      'so they were kept. Tell the user, show them the records with list_blocked_deletes, and only after they ' +
+      'confirm call resolve_blocked_deletes (apply = delete them, keep = keep them).',
+  };
+}
+
+/**
+ * Ensures cached data is reasonably fresh without hammering sync.jbcapp.com
+ * on rapid multi-tool turns. If the cache is empty, triggers an initial sync.
+ */
+export async function ensureFreshData(): Promise<FreshnessStatus> {
   const store = getStore();
   const meta = await store.getSyncMeta();
   const lastCheckedMs = meta.lastCheckedAt ? Date.parse(meta.lastCheckedAt) : 0;
   const hasAnyData = Boolean(meta.hashes.workout || meta.cursors.workout);
 
   if (hasAnyData && Date.now() - lastCheckedMs < AUTO_CHECK_COOLDOWN_MS) {
-    return { synced: false, complete: true };
+    return withPendingDeletes({ synced: false, complete: true }, meta.pendingDeleteCounts);
   }
 
   try {
@@ -654,17 +852,16 @@ export async function ensureFreshData(): Promise<{
       if (!hasAnyData) {
         throw new Error('Initial X3 sync is still running in another request. Please retry shortly.');
       }
-      return { synced: false, complete: false, inProgress: true };
+      return withPendingDeletes({ synced: false, complete: false, inProgress: true }, meta.pendingDeleteCounts);
     }
-    return { synced: res.synced, complete: res.complete };
+    return withPendingDeletes({ synced: res.synced, complete: res.complete }, res.pendingDeletes);
   } catch (err) {
     // If we already have cached workouts, serve them gracefully and surface the warning
     if (hasAnyData) {
-      return {
-        synced: false,
-        complete: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
+      return withPendingDeletes(
+        { synced: false, complete: false, error: err instanceof Error ? err.message : String(err) },
+        meta.pendingDeleteCounts
+      );
     }
     throw err;
   }

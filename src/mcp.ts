@@ -15,7 +15,7 @@ import {
   normalizeQuery,
 } from './analytics.js';
 import { getStore } from './store.js';
-import { ensureFreshData, syncWithX3 } from './x3-sync.js';
+import { ensureFreshData, listPendingDeletes, resolvePendingDeletes, syncWithX3 } from './x3-sync.js';
 
 function jsonResult(data: unknown) {
   return {
@@ -415,6 +415,46 @@ export function createX3McpServer(): McpServer {
           storageBackend: getStore().backend,
         };
       })
+  );
+
+  server.registerTool(
+    'list_blocked_deletes',
+    {
+      title: 'List Deletes Held Back by the Sync Safety Guard',
+      description:
+        'Lists records that X3 asked to delete but the sync held back because too many arrived at once (a mass-delete safety limit that protects the cache from an upstream glitch). The records are still in the cache. Each entry shows the table, id, when it was blocked and a summary (date, workout or exercise name, reps) so the user can decide. Tool responses show syncStatus.pendingDeletes when any exist.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    async () =>
+      runTool('list_blocked_deletes', async () => {
+        const entries = await listPendingDeletes();
+        return { count: entries.length, entries };
+      })
+  );
+
+  server.registerTool(
+    'resolve_blocked_deletes',
+    {
+      title: 'Resolve Deletes Held Back by the Sync Safety Guard',
+      description:
+        'Settles deletes listed by list_blocked_deletes. action "apply" deletes the records from the cache (use when the user really deleted those workouts in the X3 app); action "keep" keeps them and forgets the delete (use when the deletes were a glitch). Only call this after the user has seen the list and confirmed which action they want. Applies to every pending delete unless ids or table narrow it.',
+      inputSchema: {
+        action: z.enum(['apply', 'keep']).describe('"apply" = delete the records; "keep" = keep them'),
+        ids: z
+          .array(z.string().min(1))
+          .max(5000)
+          .optional()
+          .describe('Only these record ids (from list_blocked_deletes); default all'),
+        table: z
+          .enum(['exerciseConfig', 'workoutConfig', 'workout', 'exercise'])
+          .optional()
+          .describe('Only this table; default all'),
+      },
+      annotations: { destructiveHint: true, idempotentHint: true },
+    },
+    async ({ action, ids, table }) =>
+      runTool('resolve_blocked_deletes', async () => resolvePendingDeletes({ action, ids, table }))
   );
 
   return server;

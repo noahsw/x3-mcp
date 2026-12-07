@@ -5,7 +5,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { LocalFileStore, setStoreForTesting } from '../src/store.js';
 import type { CompactExercise, CompactWorkout } from '../src/types.js';
-import { syncWithX3 } from '../src/x3-sync.js';
+import app from '../server.js';
+import { ensureFreshData, listPendingDeletes, resolvePendingDeletes, syncWithX3 } from '../src/x3-sync.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -138,6 +139,137 @@ describe('Non-destructive X3 cloud sync safety guards', () => {
     const res = await syncWithX3({ fetchImpl });
     assert.equal(res.deleted.workout, 0);
     assert.equal(res.blockedDeletes.workout, 5);
+    assert.equal(Object.keys(await store.getWorkouts()).length, 5);
+  });
+
+  /** Upstream that reports a new workout hash and serves `changes` as a single page. */
+  function upstream(changes: Array<{ id: string; action: string; data?: string }>, hash = 'hash_wo_22222222') {
+    return async (url: string) => {
+      if (url.endsWith('/get-hashes-v2')) {
+        return jsonResponse({
+          exerciseConfig: 'hash_ec_11111111',
+          workoutConfig: 'hash_wc_11111111',
+          workout: hash,
+          exercise: 'hash_ex_11111111',
+        });
+      }
+      return jsonResponse({
+        remaining: 0,
+        latestDate: '2026-12-06T00:00:00.000Z',
+        latestId: changes[changes.length - 1]?.id ?? 'w-5',
+        changes: changes.map((c) => ({ table: 'workout', data: '{}', ...c })),
+      });
+    };
+  }
+  const wipe = (ids: string[]) => ids.map((id) => ({ id, action: 'delete' }));
+  const ALL = ['w-1', 'w-2', 'w-3', 'w-4', 'w-5'];
+
+  it('keeps blocked deletes as pending instead of dropping them when the cursor moves on', async () => {
+    const res = await syncWithX3({ fetchImpl: upstream(wipe(ALL)) });
+    assert.equal(res.blockedDeletes.workout, 5);
+    assert.deepEqual(res.pendingDeletes, { workout: 5 });
+
+    // The sync still moved past the page (holding it would freeze every later change)...
+    const meta = await store.getSyncMeta();
+    assert.equal(meta.hashes.workout, 'hash_wo_22222222');
+    assert.equal(meta.cursors.workout?.date, '2026-12-06T00:00:00.000Z');
+    // ...but the deletes are recorded, and every tool call reports them.
+    assert.deepEqual(meta.pendingDeleteCounts, { workout: 5 });
+    assert.deepEqual(Object.keys((await store.getPendingDeletes()).workout ?? {}).sort(), ALL);
+    const status = await ensureFreshData();
+    assert.deepEqual(status.pendingDeletes, { workout: 5 });
+    assert.match(status.pendingDeletesNote!, /list_blocked_deletes/);
+
+    // A later no-op sync doesn't forget them
+    const again = await syncWithX3({ fetchImpl: upstream([]) });
+    assert.deepEqual(again.pendingDeletes, { workout: 5 });
+
+    const listed = await listPendingDeletes();
+    assert.equal(listed.length, 5);
+    assert.deepEqual(listed.find((e) => e.id === 'w-1')?.summary, {
+      date: '2026-11-01',
+      workoutName: null,
+      exerciseCount: 1,
+      activeDurationSec: 600,
+      note: undefined,
+    });
+  });
+
+  it('records pending deletes before advancing the cursor, so a crash in between loses nothing', async () => {
+    const realSetSyncMeta = store.setSyncMeta.bind(store);
+    store.setSyncMeta = async () => {
+      throw new Error('simulated crash before the cursor checkpoint');
+    };
+    await assert.rejects(() => syncWithX3({ fetchImpl: upstream(wipe(ALL)) }), /simulated crash/);
+    store.setSyncMeta = realSetSyncMeta;
+
+    assert.equal(Object.keys((await store.getPendingDeletes()).workout ?? {}).length, 5);
+    assert.equal((await store.getSyncMeta()).hashes.workout, 'hash_wo_11111111', 'cursor did not move');
+  });
+
+  it('drops a pending delete when X3 later sends the record again or the delete goes through', async () => {
+    await syncWithX3({ fetchImpl: upstream(wipe(ALL)) });
+
+    const restored = {
+      id: 'w-2',
+      action: 'update',
+      data: JSON.stringify({ id: 'w-2', created_at: '2026-11-02T18:00:00.000Z', updated_at: '2026-12-07T00:00:00.000Z' }),
+    };
+    // w-2 comes back as an update; w-3 is deleted again, this time within the limit
+    const res = await syncWithX3({ fetchImpl: upstream([restored, ...wipe(['w-3'])], 'hash_wo_33333333') });
+    assert.equal(res.deleted.workout, 1);
+    assert.deepEqual(res.pendingDeletes, { workout: 3 });
+    assert.deepEqual(Object.keys((await store.getPendingDeletes()).workout ?? {}).sort(), ['w-1', 'w-4', 'w-5']);
+    assert.equal((await store.getWorkouts())['w-3'], undefined);
+  });
+
+  it('applies or keeps pending deletes only when resolved', async () => {
+    await syncWithX3({ fetchImpl: upstream(wipe(ALL)) });
+
+    const kept = await resolvePendingDeletes({ action: 'keep', ids: ['w-1', 'w-2', 'nope'] });
+    assert.deepEqual(kept.resolved, { workout: 2 });
+    assert.deepEqual(kept.notPending, ['nope']);
+    assert.deepEqual(kept.remaining, { workout: 3 });
+    assert.ok((await store.getWorkouts())['w-1'], 'keep leaves the record');
+
+    const applied = await resolvePendingDeletes({ action: 'apply' });
+    assert.deepEqual(applied.resolved, { workout: 3 });
+    assert.deepEqual(applied.remaining, {});
+    assert.deepEqual(Object.keys(await store.getWorkouts()).sort(), ['w-1', 'w-2']);
+    assert.deepEqual((await store.getSyncMeta()).pendingDeleteCounts, {});
+    assert.equal((await ensureFreshData()).pendingDeletes, undefined);
+  });
+
+  it('applies exercise deletes to the rep data too', async () => {
+    await store.upsertExerciseReps([{ id: 'e-1', reps: [] }], []);
+    await store.setPendingDeletes({ exercise: { 'e-1': '2026-12-06T00:00:00.000Z' } });
+    await resolvePendingDeletes({ action: 'apply', table: 'exercise' });
+    assert.equal((await store.getExercises())['e-1'], undefined);
+    assert.deepEqual(await store.getExerciseRepsByIds(['e-1']), {});
+  });
+
+  it('exposes pending deletes over MCP and lets the client resolve them', async () => {
+    await syncWithX3({ fetchImpl: upstream(wipe(ALL)) });
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const res = await app.request('https://x3-mcp.example.test/mcp', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.MCP_API_KEY}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      });
+      const body = (await res.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+      assert.ok(!body.result.isError, body.result.content[0].text);
+      return JSON.parse(body.result.content[0].text);
+    };
+
+    // Ordinary tool calls carry the warning
+    assert.deepEqual((await call('list_workouts', { limit: 1 })).syncStatus.pendingDeletes, { workout: 5 });
+    assert.equal((await call('list_blocked_deletes')).count, 5);
+    assert.deepEqual((await call('resolve_blocked_deletes', { action: 'keep' })).resolved, { workout: 5 });
+    assert.equal((await call('list_workouts', { limit: 1 })).syncStatus.pendingDeletes, undefined);
     assert.equal(Object.keys(await store.getWorkouts()).length, 5);
   });
 
