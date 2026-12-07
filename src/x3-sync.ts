@@ -26,10 +26,11 @@ const AUTO_CHECK_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes
 const FETCH_TIMEOUT_MS = 10_000;
 // Don't start a page with less budget left than this: it would likely be cut off and wasted.
 const MIN_PAGE_BUDGET_MS = 1_500;
-// How long a tool call waits for its freshness check before answering from the cache and
-// letting the sync finish in the background. A no-change hash check normally fits easily.
+// How long a tool call waits for X3 to say whether anything changed (the hash check, plus a
+// token refresh at most) before answering from the cache and syncing in the background.
 const FRESHNESS_WAIT_MS = 2_500;
-// Budget for the sync a tool call kicks off (it runs past the response via waitUntil).
+// Hard limit for the sync a tool call kicks off. When the hash check shows new data the call
+// waits for the sync (so e.g. yesterday's workout is in the answer), but never past this.
 const AUTO_SYNC_BUDGET_MS = 12_000;
 const SYNC_LOCK_NAME = 'x3-sync';
 const MAX_EXISTING_DELETES_PER_SYNC: Record<SyncTable, number> = {
@@ -392,6 +393,8 @@ export interface SyncOptions {
   fetchImpl?: FetchLike;
   /** How long to wait for a concurrent sync to finish before giving up (default 0: don't wait) */
   lockWaitMs?: number;
+  /** Called once X3's hashes are known, with the tables that have changes to fetch. */
+  onHashesChecked?: (tablesToSync: SyncTable[]) => void;
 }
 
 function emptyTableCounts(): Record<SyncTable, number> {
@@ -480,6 +483,8 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
         isNonEmptyString(remoteHashes[t]) &&
         (options.forceFullResync || workingMeta.hashes[t] !== remoteHashes[t])
     );
+
+    options.onHashesChecked?.(tablesToSync);
 
     if (tablesToSync.length === 0) {
       meta.lastCheckedAt = nowIso;
@@ -879,7 +884,7 @@ function withPendingDeletes(
  * on rapid multi-tool turns. If the cache is empty, triggers an initial sync.
  */
 export async function ensureFreshData(
-  options: { waitMs?: number; fetchImpl?: FetchLike } = {}
+  options: { waitMs?: number; syncBudgetMs?: number; fetchImpl?: FetchLike } = {}
 ): Promise<FreshnessStatus> {
   const store = getStore();
   const meta = await store.getSyncMeta();
@@ -892,10 +897,15 @@ export async function ensureFreshData(
 
   // With cached data, never block on another invocation's sync: serve the cache.
   // With an empty cache there is nothing to serve, so wait for the in-flight backfill.
+  let onHashesChecked: (tables: SyncTable[]) => void = () => {};
+  const hashesChecked = new Promise<'hashes-checked'>((resolve) => {
+    onHashesChecked = () => resolve('hashes-checked');
+  });
   const sync = syncWithX3({
-    timeBudgetMs: AUTO_SYNC_BUDGET_MS,
+    timeBudgetMs: options.syncBudgetMs ?? AUTO_SYNC_BUDGET_MS,
     lockWaitMs: hasAnyData ? 0 : 20_000,
     fetchImpl: options.fetchImpl,
+    onHashesChecked,
   });
 
   if (!hasAnyData) {
@@ -906,20 +916,25 @@ export async function ensureFreshData(
     return withPendingDeletes({ synced: res.synced, complete: res.complete }, res.pendingDeletes);
   }
 
-  // Cached data exists: give the sync a short head start (usually enough for the hash check
-  // and a page or two, so a just-finished workout shows up), then answer from the cache and
-  // let the sync finish after the response instead of making the user wait for it.
+  // Cached data exists. Wait briefly for X3 to say whether anything changed. If it did, wait
+  // for the sync to bring it in (bounded by the sync's hard budget): stale data there would
+  // be a wrong answer, e.g. a morning briefing missing yesterday's workout. If X3 is too slow
+  // to even answer the hash check, answer from the cache and let the sync finish after the
+  // response instead of making the user wait on an unresponsive upstream.
+  const settled = sync.then(
+    (res) => ({ res }),
+    (err: unknown) => ({ err })
+  );
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const outcome = await Promise.race([
-    sync.then(
-      (res) => ({ res }),
-      (err: unknown) => ({ err })
-    ),
-    new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), options.waitMs ?? FRESHNESS_WAIT_MS);
+  const first = await Promise.race([
+    settled,
+    hashesChecked,
+    new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), options.waitMs ?? FRESHNESS_WAIT_MS);
     }),
   ]);
   clearTimeout(timer);
+  const outcome = first === 'timeout' ? null : first === 'hashes-checked' ? await settled : first;
 
   if (outcome === null) {
     waitUntil(

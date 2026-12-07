@@ -105,6 +105,33 @@ describe('Sync latency (tool calls must not wait on X3)', () => {
     assert.deepEqual(await ensureFreshData({ fetchImpl: x3.fetchImpl }), { synced: false, complete: true });
   });
 
+  it("waits for new data once X3 says there is some (the morning-brief case)", async () => {
+    await seed(true);
+    // Hash check is quick and shows a change; fetching the new workout takes 400ms,
+    // far longer than the 50ms wait for the hash check.
+    const x3 = slowX3(10, 400);
+
+    const started = performance.now();
+    const status = await ensureFreshData({ waitMs: 50, fetchImpl: x3.fetchImpl });
+    const elapsed = performance.now() - started;
+
+    assert.deepEqual(status, { synced: true, complete: true }, 'answer includes the new data');
+    assert.ok(elapsed >= 400, `returned after ${elapsed.toFixed(0)}ms, before the new data arrived`);
+    assert.equal((await store.getSyncMeta()).hashes.workout, NEW_HASHES.workout);
+  });
+
+  it('never waits past the sync budget, even for new data', async () => {
+    await seed(true);
+    const x3 = slowX3(10, 30_000); // hash check fine, changes page hangs
+
+    const started = performance.now();
+    const status = await ensureFreshData({ waitMs: 50, syncBudgetMs: 2_000, fetchImpl: x3.fetchImpl });
+    const elapsed = performance.now() - started;
+
+    assert.ok(elapsed < 2_300, `waited ${elapsed.toFixed(0)}ms with a 2000ms budget`);
+    assert.deepEqual(status, { synced: true, complete: false });
+  });
+
   it('still returns the synced result when X3 answers within the wait', async () => {
     await seed(true);
     const status = await ensureFreshData({ waitMs: 1_000, fetchImpl: slowX3(10).fetchImpl });
