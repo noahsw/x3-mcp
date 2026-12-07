@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import app from '../server.js';
 import { LocalFileStore, setStoreForTesting } from '../src/store.js';
 import { ensureFreshData, syncWithX3 } from '../src/x3-sync.js';
 
@@ -169,6 +170,46 @@ describe('Sync latency (tool calls must not wait on X3)', () => {
     }
     assert.deepEqual(unhandled, []);
     assert.ok(errors.some((e) => String(e).includes('Background X3 sync failed')));
+  });
+
+  it('sync_workouts waits out a sync already running in the background instead of reporting nothing', async () => {
+    await seed(true);
+    // Another tool call's background sync holds the lock for 300ms more
+    const held = await store.tryAcquireLock('x3-sync', 60_000);
+    assert.ok(held);
+    const release = setTimeout(() => void store.releaseLock('x3-sync', held), 300);
+
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = slowX3(10).fetchImpl as typeof fetch;
+    try {
+      const started = performance.now();
+      const res = await app.request('https://x3-mcp.example.test/mcp', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.MCP_API_KEY}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'sync_workouts', arguments: {} },
+        }),
+      });
+      const body = (await res.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+      assert.ok(!body.result.isError, body.result.content[0].text);
+      const out = JSON.parse(body.result.content[0].text);
+
+      assert.ok(performance.now() - started >= 300, 'waited for the running sync');
+      assert.equal(out.upToDate, true);
+      assert.equal(out.alreadyRunning, undefined);
+      assert.equal(out.note, undefined);
+      assert.equal((await store.getSyncMeta()).hashes.workout, NEW_HASHES.workout);
+    } finally {
+      globalThis.fetch = realFetch;
+      clearTimeout(release);
+    }
   });
 
   it('treats the time budget as a hard limit: a hung page is cut off, not waited out', async () => {

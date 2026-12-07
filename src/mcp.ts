@@ -396,7 +396,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'Sync X3 Force Workouts Now',
       description:
-        'Forces an immediate incremental sync with the X3 Force cloud backend (sync.jbcapp.com). Normally runs automatically every 2 minutes, but useful right after finishing a workout.',
+        'Forces an immediate incremental sync with the X3 Force cloud backend (sync.jbcapp.com) and waits for it, including for a sync already running in the background. Other tools check for new data automatically but may answer from the cache when X3 is slow; for a scheduled or async job that needs complete data (e.g. a morning briefing), call this first and continue only if upToDate is true. If upToDate is false, call it again (it resumes where it stopped) or say the workout data may be incomplete.',
       inputSchema: {
         forceFullResync: z
           .boolean()
@@ -409,8 +409,19 @@ export function createX3McpServer(): McpServer {
         const result = await syncWithX3({
           forceFullResync,
           timeBudgetMs: 20_000,
+          // A background sync started by another tool call holds the lock for at most its
+          // 12s budget; wait it out and then check again, rather than reporting "nothing
+          // synced" to a caller that asked for fresh data.
+          lockWaitMs: 15_000,
         });
+        const upToDate = result.complete && !result.alreadyRunning;
         return {
+          upToDate,
+          note: upToDate
+            ? undefined
+            : result.alreadyRunning
+              ? 'Another sync is still running. Call sync_workouts again shortly.'
+              : 'X3 has more changes than fit in one call. Call sync_workouts again to continue.',
           ...result,
           storageBackend: getStore().backend,
         };
