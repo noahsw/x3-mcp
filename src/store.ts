@@ -10,6 +10,7 @@ import type {
   ExerciseRepsRecord,
   OAuthClientRecord,
   OAuthCodeRecord,
+  PendingDeletes,
   SyncMeta,
   WorkoutConfig,
   X3AuthTokens,
@@ -18,6 +19,7 @@ import type {
 const KEYS = {
   auth: 'x3:auth',
   syncMeta: 'x3:sync_meta',
+  pendingDeletes: 'x3:sync:pending_deletes',
   exerciseConfigs: 'x3:exercise_configs',
   workoutConfigs: 'x3:workout_configs',
   workouts: 'x3:workouts',
@@ -147,6 +149,10 @@ export interface DataStore {
 
   getSyncMeta(): Promise<SyncMeta>;
   setSyncMeta(meta: SyncMeta): Promise<void>;
+
+  /** Deletes held back by the sync's mass-delete guard, awaiting the user's decision. */
+  getPendingDeletes(): Promise<PendingDeletes>;
+  setPendingDeletes(pending: PendingDeletes): Promise<void>;
 
   getExerciseConfigs(): Promise<Record<string, ExerciseConfig>>;
   upsertExerciseConfigs(items: ExerciseConfig[], deletes: string[]): Promise<void>;
@@ -291,6 +297,14 @@ class UpstashStore implements DataStore {
     await this.redis.set(KEYS.syncMeta, meta);
   }
 
+  async getPendingDeletes(): Promise<PendingDeletes> {
+    return (await this.redis.get<PendingDeletes>(KEYS.pendingDeletes)) ?? {};
+  }
+
+  async setPendingDeletes(pending: PendingDeletes): Promise<void> {
+    await this.redis.set(KEYS.pendingDeletes, pending);
+  }
+
   private async getHash<T>(key: string): Promise<Record<string, T>> {
     const raw = await this.redis.hgetall<Record<string, unknown>>(key);
     return parseHashMap<T>(raw);
@@ -425,6 +439,7 @@ class UpstashStore implements DataStore {
 interface LocalFileDb {
   auth: X3AuthTokens | EncryptedBlob | null;
   syncMeta: SyncMeta;
+  pendingDeletes: PendingDeletes;
   exerciseConfigs: Record<string, ExerciseConfig>;
   workoutConfigs: Record<string, WorkoutConfig>;
   workouts: Record<string, CompactWorkout>;
@@ -439,6 +454,7 @@ interface LocalFileDb {
 const EMPTY_LOCAL_DB: LocalFileDb = {
   auth: null,
   syncMeta: { hashes: {}, cursors: {} },
+  pendingDeletes: {},
   exerciseConfigs: {},
   workoutConfigs: {},
   workouts: {},
@@ -535,6 +551,14 @@ export class LocalFileStore implements DataStore {
 
   getSyncMeta() {
     return this.view((db) => db.syncMeta);
+  }
+  getPendingDeletes() {
+    return this.view((db) => db.pendingDeletes);
+  }
+  async setPendingDeletes(pending: PendingDeletes) {
+    await this.mutate((db) => {
+      db.pendingDeletes = pending;
+    });
   }
   async setSyncMeta(meta: SyncMeta) {
     await this.mutate((db) => {

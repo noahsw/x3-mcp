@@ -20,7 +20,15 @@ export interface SyncMeta {
   cursors: SyncCursors;
   lastCheckedAt?: string;
   lastSyncedAt?: string;
+  /** Per-table count of PendingDeletes, so every tool call can surface them without loading the list. */
+  pendingDeleteCounts?: Partial<Record<SyncTable, number>>;
 }
+
+/**
+ * Deletes sent by X3 that the mass-delete safety guard held back, kept until the user
+ * confirms or rejects them: table -> record id -> ISO time it was first blocked.
+ */
+export type PendingDeletes = Partial<Record<SyncTable, Record<string, string>>>;
 
 export interface X3AuthTokens {
   accessToken: string;
