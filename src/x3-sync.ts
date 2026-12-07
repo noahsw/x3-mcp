@@ -1,4 +1,4 @@
-import { metric } from '@vercel/functions';
+import { metric, waitUntil } from '@vercel/functions';
 import { acquireLock, getStore } from './store.js';
 import type {
   PendingDeletes,
@@ -24,6 +24,13 @@ const DEFAULT_CURSOR: SyncCursor = {
 const SYNC_TABLES: SyncTable[] = ['exerciseConfig', 'workoutConfig', 'workout', 'exercise'];
 const AUTO_CHECK_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes
 const FETCH_TIMEOUT_MS = 10_000;
+// Don't start a page with less budget left than this: it would likely be cut off and wasted.
+const MIN_PAGE_BUDGET_MS = 1_500;
+// How long a tool call waits for its freshness check before answering from the cache and
+// letting the sync finish in the background. A no-change hash check normally fits easily.
+const FRESHNESS_WAIT_MS = 2_500;
+// Budget for the sync a tool call kicks off (it runs past the response via waitUntil).
+const AUTO_SYNC_BUDGET_MS = 12_000;
 const SYNC_LOCK_NAME = 'x3-sync';
 const MAX_EXISTING_DELETES_PER_SYNC: Record<SyncTable, number> = {
   exerciseConfig: 5,
@@ -70,7 +77,16 @@ function validateChangesPage(raw: unknown): GetChangesResponse {
   return raw as GetChangesResponse;
 }
 
-async function x3Fetch<T>(path: string, body?: unknown, fetchImpl: FetchLike = fetch): Promise<T> {
+function isTimeout(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+}
+
+async function x3Fetch<T>(
+  path: string,
+  body?: unknown,
+  fetchImpl: FetchLike = fetch,
+  timeoutMs = FETCH_TIMEOUT_MS
+): Promise<T> {
   const send = (token: string): Promise<Response> =>
     fetchImpl(`${SYNC_BASE_URL}${path}`, {
       method: 'POST',
@@ -81,7 +97,7 @@ async function x3Fetch<T>(path: string, body?: unknown, fetchImpl: FetchLike = f
         'User-Agent': 'X3F/252 CFNetwork/3896.200.61 Darwin/27.2.0',
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal: AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs))), // must be a whole number of ms
     });
 
   let token = await getValidX3AccessToken();
@@ -429,6 +445,11 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
   const store = getStore();
   const pageLimit = options.pageLimit ?? 50;
   const fetchImpl = options.fetchImpl ?? fetch;
+  // The budget is a hard wall-clock limit: each request's timeout is capped to what is left,
+  // so a slow page can't stretch the sync (and the caller) past it. Token refreshes inside
+  // x3Fetch keep their own 10s timeout; they are rare (about once a day).
+  const deadline = startedAt + timeBudgetMs;
+  const remainingMs = () => deadline - performance.now();
 
   const upserted = emptyTableCounts();
   const deleted = emptyTableCounts();
@@ -439,7 +460,12 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
 
   try {
     const meta = await store.getSyncMeta();
-    const rawHashes = await x3Fetch<unknown>('/get-hashes-v2', undefined, fetchImpl);
+    const rawHashes = await x3Fetch<unknown>(
+      '/get-hashes-v2',
+      undefined,
+      fetchImpl,
+      Math.max(MIN_PAGE_BUDGET_MS, Math.min(FETCH_TIMEOUT_MS, remainingMs()))
+    );
     const remoteHashes = validateRemoteHashes(rawHashes);
     const nowIso = new Date().toISOString();
 
@@ -523,21 +549,34 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
       let tableFinished = false;
 
       while (!tableFinished) {
-        if (performance.now() - startedAt >= timeBudgetMs) {
+        const pageTimeoutMs = Math.min(FETCH_TIMEOUT_MS, remainingMs());
+        if (pageTimeoutMs < MIN_PAGE_BUDGET_MS) {
           complete = false;
           break;
         }
 
-        const rawPage = await x3Fetch<unknown>(
-          '/get-changes',
-          {
-            table,
-            date: cursor.date,
-            id: cursor.id,
-            limit: pageLimit,
-          },
-          fetchImpl
-        );
+        let rawPage: unknown;
+        try {
+          rawPage = await x3Fetch<unknown>(
+            '/get-changes',
+            {
+              table,
+              date: cursor.date,
+              id: cursor.id,
+              limit: pageLimit,
+            },
+            fetchImpl,
+            pageTimeoutMs
+          );
+        } catch (err) {
+          // Cut off by the budget rather than by X3 being down: nothing from this page was
+          // written and the cursor hasn't moved, so the next sync simply resumes here.
+          if (pageTimeoutMs < FETCH_TIMEOUT_MS && isTimeout(err)) {
+            complete = false;
+            break;
+          }
+          throw err;
+        }
         const page = validateChangesPage(rawPage);
         pagesFetched += 1;
 
@@ -808,6 +847,11 @@ export interface FreshnessStatus {
   synced: boolean;
   complete: boolean;
   inProgress?: boolean;
+  /**
+   * The check took longer than a tool call should wait, so this answer comes from the cache
+   * while the sync finishes in the background; the next call will see its results.
+   */
+  refreshingInBackground?: boolean;
   error?: string;
   /** Present only when deletes are awaiting the user's decision. */
   pendingDeletes?: Partial<Record<SyncTable, number>>;
@@ -834,7 +878,9 @@ function withPendingDeletes(
  * Ensures cached data is reasonably fresh without hammering sync.jbcapp.com
  * on rapid multi-tool turns. If the cache is empty, triggers an initial sync.
  */
-export async function ensureFreshData(): Promise<FreshnessStatus> {
+export async function ensureFreshData(
+  options: { waitMs?: number; fetchImpl?: FetchLike } = {}
+): Promise<FreshnessStatus> {
   const store = getStore();
   const meta = await store.getSyncMeta();
   const lastCheckedMs = meta.lastCheckedAt ? Date.parse(meta.lastCheckedAt) : 0;
@@ -844,25 +890,59 @@ export async function ensureFreshData(): Promise<FreshnessStatus> {
     return withPendingDeletes({ synced: false, complete: true }, meta.pendingDeleteCounts);
   }
 
-  try {
-    // With cached data, never block on another invocation's sync: serve the cache.
-    // With an empty cache there is nothing to serve, so wait for the in-flight backfill.
-    const res = await syncWithX3({ timeBudgetMs: 12_000, lockWaitMs: hasAnyData ? 0 : 20_000 });
+  // With cached data, never block on another invocation's sync: serve the cache.
+  // With an empty cache there is nothing to serve, so wait for the in-flight backfill.
+  const sync = syncWithX3({
+    timeBudgetMs: AUTO_SYNC_BUDGET_MS,
+    lockWaitMs: hasAnyData ? 0 : 20_000,
+    fetchImpl: options.fetchImpl,
+  });
+
+  if (!hasAnyData) {
+    const res = await sync; // nothing cached yet: errors propagate to the caller
     if (res.alreadyRunning) {
-      if (!hasAnyData) {
-        throw new Error('Initial X3 sync is still running in another request. Please retry shortly.');
-      }
-      return withPendingDeletes({ synced: false, complete: false, inProgress: true }, meta.pendingDeleteCounts);
+      throw new Error('Initial X3 sync is still running in another request. Please retry shortly.');
     }
     return withPendingDeletes({ synced: res.synced, complete: res.complete }, res.pendingDeletes);
-  } catch (err) {
-    // If we already have cached workouts, serve them gracefully and surface the warning
-    if (hasAnyData) {
-      return withPendingDeletes(
-        { synced: false, complete: false, error: err instanceof Error ? err.message : String(err) },
-        meta.pendingDeleteCounts
-      );
-    }
-    throw err;
   }
+
+  // Cached data exists: give the sync a short head start (usually enough for the hash check
+  // and a page or two, so a just-finished workout shows up), then answer from the cache and
+  // let the sync finish after the response instead of making the user wait for it.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    sync.then(
+      (res) => ({ res }),
+      (err: unknown) => ({ err })
+    ),
+    new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), options.waitMs ?? FRESHNESS_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+
+  if (outcome === null) {
+    waitUntil(
+      sync.catch((err) => {
+        console.error('Background X3 sync failed:', err instanceof Error ? err.message : err);
+      })
+    );
+    return withPendingDeletes(
+      { synced: false, complete: false, inProgress: true, refreshingInBackground: true },
+      meta.pendingDeleteCounts
+    );
+  }
+  if ('err' in outcome) {
+    // Serve the cached workouts and surface the warning
+    const err = outcome.err;
+    return withPendingDeletes(
+      { synced: false, complete: false, error: err instanceof Error ? err.message : String(err) },
+      meta.pendingDeleteCounts
+    );
+  }
+  const res = outcome.res;
+  if (res.alreadyRunning) {
+    return withPendingDeletes({ synced: false, complete: false, inProgress: true }, meta.pendingDeleteCounts);
+  }
+  return withPendingDeletes({ synced: res.synced, complete: res.complete }, res.pendingDeletes);
 }
