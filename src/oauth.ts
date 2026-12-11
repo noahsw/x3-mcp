@@ -6,7 +6,15 @@ import { getStore } from './store.js';
 const ACCESS_TOKEN_TTL_SEC = 24 * 60 * 60; // 24 hours
 const REFRESH_TOKEN_TTL_SEC = 90 * 24 * 60 * 60; // 90 days
 const AUTH_CODE_TTL_SEC = 5 * 60; // 5 minutes
-const CLIENT_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
+// A client registration lives as long as its newest refresh token: each refresh renews it,
+// so a connected client is never orphaned (with MCP_DISABLE_DCR it couldn't re-register).
+const CLIENT_TTL_SEC = REFRESH_TOKEN_TTL_SEC;
+/**
+ * The only scope this server grants, whatever a client asks for: a requested scope is never
+ * echoed into tokens or the consent page. RFC 6749 §3.3 allows granting a different scope
+ * than requested; the token response's `scope` says which.
+ */
+const SUPPORTED_SCOPE = 'workouts:read';
 const CSRF_COOKIE_NAME = 'x3_csrf';
 const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
 const SAFE_HOST_RE = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/;
@@ -86,12 +94,19 @@ function warnOnAuthConfigOnce(): void {
   }
 }
 
+// Per-process key for comparing secrets as fixed-length HMACs (see timingSafeEqualStr).
+const COMPARE_KEY = crypto.randomBytes(32);
+
+/**
+ * Constant-time string comparison that also hides the length of the secret: both sides
+ * are reduced to 32-byte HMACs first, so a wrong-length guess takes the same path and
+ * time as a wrong same-length one.
+ */
 function timingSafeEqualStr(a: string, b: string): boolean {
-  const aBuf = Buffer.from(a, 'utf-8');
-  const bBuf = Buffer.from(b, 'utf-8');
-  if (aBuf.length !== bBuf.length) return false;
-  return crypto.timingSafeEqual(aBuf, bBuf);
+  const digest = (v: string) => crypto.createHmac('sha256', COMPARE_KEY).update(v, 'utf-8').digest();
+  return crypto.timingSafeEqual(digest(a), digest(b));
 }
+
 
 /**
  * The client address used for per-IP rate limits. Forwarding headers are client-controlled
@@ -114,16 +129,55 @@ export function getClientIp(c: Context): string {
   return env?.incoming?.socket?.remoteAddress || 'unknown';
 }
 
-function isValidHttpsRedirectUri(raw: string): boolean {
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
+
+function isLoopbackHttp(u: URL): boolean {
+  return u.protocol === 'http:' && LOOPBACK_HOSTS.has(u.hostname);
+}
+
+/**
+ * HTTPS redirect URIs, plus http:// on a loopback address for native and CLI clients
+ * (OAuth 2.1 §8.4.2, RFC 8252 §7.3): a code sent there never leaves the user's machine.
+ */
+function isValidRedirectUri(raw: string): boolean {
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > 512) return false;
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:') return false;
+    if (parsed.protocol !== 'https:' && !isLoopbackHttp(parsed)) return false;
     if (parsed.username || parsed.password) return false;
+    if (parsed.hash) return false;
     return Boolean(parsed.hostname);
   } catch {
     return false;
   }
+}
+
+/**
+ * Exact match, except that a loopback redirect may use any port: native clients bind
+ * an ephemeral port at request time (RFC 8252 §7.3).
+ */
+function isRegisteredRedirectUri(registered: string[], requested: string): boolean {
+  if (registered.includes(requested)) return true;
+  let req: URL;
+  try {
+    req = new URL(requested);
+  } catch {
+    return false;
+  }
+  if (!isLoopbackHttp(req)) return false;
+  return registered.some((r) => {
+    try {
+      const reg = new URL(r);
+      return (
+        isLoopbackHttp(reg) &&
+        reg.hostname === req.hostname &&
+        reg.pathname === req.pathname &&
+        reg.search === req.search
+      );
+    } catch {
+      return false;
+    }
+  });
 }
 
 interface SignedTokenPayload {
@@ -326,7 +380,7 @@ export function registerOAuthRoutes(app: Hono): void {
       resource: `${origin}/mcp`,
       authorization_servers: [origin],
       bearer_methods_supported: ['header'],
-      scopes_supported: ['workouts:read'],
+      scopes_supported: [SUPPORTED_SCOPE],
     });
   };
   app.get('/.well-known/oauth-protected-resource', protectedResourceHandler);
@@ -344,8 +398,8 @@ export function registerOAuthRoutes(app: Hono): void {
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
-      token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
-      scopes_supported: ['workouts:read'],
+      token_endpoint_auth_methods_supported: ['none'],
+      scopes_supported: [SUPPORTED_SCOPE],
     });
   });
 
@@ -376,18 +430,21 @@ export function registerOAuthRoutes(app: Hono): void {
       return c.json(
         {
           error: 'invalid_client_metadata',
-          error_description: 'redirect_uris must be a non-empty array of at most 5 HTTPS URIs',
+          error_description: 'redirect_uris must be a non-empty array of at most 5 HTTPS (or http://127.0.0.1) URIs',
         },
         400
       );
     }
 
     const redirectUris = body.redirect_uris.filter(
-      (u): u is string => typeof u === 'string' && isValidHttpsRedirectUri(u)
+      (u): u is string => typeof u === 'string' && isValidRedirectUri(u)
     );
     if (redirectUris.length !== body.redirect_uris.length) {
       return c.json(
-        { error: 'invalid_client_metadata', error_description: 'All redirect_uris must be valid HTTPS URLs' },
+        {
+          error: 'invalid_client_metadata',
+          error_description: 'Every redirect_uri must be HTTPS, or http:// on 127.0.0.1, [::1] or localhost',
+        },
         400
       );
     }
@@ -428,14 +485,14 @@ export function registerOAuthRoutes(app: Hono): void {
     const state = c.req.query('state') || '';
     const codeChallenge = c.req.query('code_challenge') || '';
     const codeChallengeMethod = c.req.query('code_challenge_method') || '';
-    const scope = (c.req.query('scope') || 'workouts:read').slice(0, 128);
+    const scope = SUPPORTED_SCOPE;
 
-    if (!clientId || !isValidHttpsRedirectUri(redirectUri)) {
+    if (!clientId || !isValidRedirectUri(redirectUri)) {
       return c.text('Invalid or missing client_id or redirect_uri', 400);
     }
 
     const client = await getStore().getOAuthClient(clientId);
-    if (!client || !client.redirectUris.includes(redirectUri)) {
+    if (!client || !isRegisteredRedirectUri(client.redirectUris, redirectUri)) {
       return c.text('Unknown client_id or unregistered redirect_uri', 400);
     }
 
@@ -494,7 +551,7 @@ export function registerOAuthRoutes(app: Hono): void {
     const state = String(form.state ?? '');
     const codeChallenge = String(form.code_challenge ?? '');
     const codeChallengeMethod = String(form.code_challenge_method ?? '');
-    const scope = String(form.scope ?? 'workouts:read').slice(0, 128);
+    const scope = SUPPORTED_SCOPE;
     const passphrase = String(form.passphrase ?? '');
     const csrfFormToken = String(form.csrf_token ?? '');
     const csrfCookieToken = getCookie(c, CSRF_COOKIE_NAME) ?? '';
@@ -503,12 +560,12 @@ export function registerOAuthRoutes(app: Hono): void {
       return c.text('Invalid or expired CSRF token. Please restart authorization.', 403);
     }
 
-    if (!clientId || !isValidHttpsRedirectUri(redirectUri)) {
+    if (!clientId || !isValidRedirectUri(redirectUri)) {
       return c.text('Invalid client_id or redirect_uri', 400);
     }
 
     const client = await getStore().getOAuthClient(clientId);
-    if (!client || !client.redirectUris.includes(redirectUri)) {
+    if (!client || !isRegisteredRedirectUri(client.redirectUris, redirectUri)) {
       return c.text('Unknown client_id or unregistered redirect_uri', 400);
     }
 
@@ -662,6 +719,16 @@ export function registerOAuthRoutes(app: Hono): void {
         return c.json({ error: 'invalid_grant', error_description: 'Refresh token is not rotatable' }, 400);
       }
 
+      // A refresh token is bound to the client it was issued to (OAuth 2.1 §4.3.1), and that
+      // client must still be registered.
+      if (params.client_id && params.client_id !== verified.cid) {
+        return c.json({ error: 'invalid_grant', error_description: 'client_id mismatch' }, 400);
+      }
+      const client = await store.getOAuthClient(verified.cid);
+      if (!client) {
+        return c.json({ error: 'invalid_grant', error_description: 'Client is no longer registered' }, 400);
+      }
+
       // Single-use rotation: the atomic delete lets exactly one concurrent caller through.
       const consumed = await store.consumeRefreshTokenJti(verified.jti);
       if (!consumed) {
@@ -673,7 +740,9 @@ export function registerOAuthRoutes(app: Hono): void {
         );
       }
 
-      return c.json(await issueTokenPair(verified.cid, verified.scope));
+      // Keep the registration alive as long as the refresh token just issued.
+      await store.setOAuthClient(client, CLIENT_TTL_SEC);
+      return c.json(await issueTokenPair(verified.cid, SUPPORTED_SCOPE));
     }
 
     return c.json({ error: 'unsupported_grant_type' }, 400);
