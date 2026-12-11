@@ -4,6 +4,16 @@ import type { X3AuthTokens } from './types.js';
 
 const AUTH0_TOKEN_URL = 'https://auth.jaquishbiomedical.com/oauth/token';
 const DEFAULT_CLIENT_ID = 'TW5gsB8G2AAJD7nYlQuX5lgEs6fdtGvl';
+/**
+ * X3 has no public API: this server talks to the iOS app's private backend and identifies as
+ * the app. When an app update changes what the backend accepts, set X3_USER_AGENT (and
+ * X3_AUTH0_CLIENT_ID) from a fresh capture instead of editing code.
+ */
+const DEFAULT_USER_AGENT = 'X3F/252 CFNetwork/3896.200.61 Darwin/27.2.0';
+
+export function x3UserAgent(): string {
+  return process.env.X3_USER_AGENT?.trim() || DEFAULT_USER_AGENT;
+}
 const EXPIRY_BUFFER_MS = 5 * 60 * 1000; // refresh 5 minutes before expiry
 const AUTH0_TIMEOUT_MS = 10_000;
 const REFRESH_LOCK_NAME = 'x3-auth-refresh';
@@ -73,7 +83,7 @@ async function refreshX3Token(
       headers: {
         'Content-Type': 'application/json',
         Accept: '*/*',
-        'User-Agent': 'X3F/252 CFNetwork/3896.200.61 Darwin/27.2.0',
+        'User-Agent': x3UserAgent(),
       },
       body: JSON.stringify({
         grant_type: 'refresh_token',

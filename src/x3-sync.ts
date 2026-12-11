@@ -14,7 +14,7 @@ import type {
   SyncTable,
   WorkoutConfig,
 } from './types.js';
-import { getValidX3AccessToken } from './x3-auth.js';
+import { getValidX3AccessToken, x3UserAgent } from './x3-auth.js';
 
 const SYNC_BASE_URL = 'https://sync.jbcapp.com';
 const DEFAULT_CURSOR: SyncCursor = {
@@ -95,7 +95,7 @@ async function x3Fetch<T>(
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
         Accept: '*/*',
-        'User-Agent': 'X3F/252 CFNetwork/3896.200.61 Darwin/27.2.0',
+        'User-Agent': x3UserAgent(),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs))), // must be a whole number of ms
@@ -111,7 +111,11 @@ async function x3Fetch<T>(
   if (!res.ok) {
     const text = await res.text();
     console.error(`X3 sync ${path} failed (${res.status}): ${text.slice(0, 300)}`);
-    throw new Error(`Upstream X3 sync request failed (HTTP ${res.status})`);
+    const hint =
+      res.status === 400 || res.status === 403 || res.status === 404 || res.status === 410
+        ? ' The private X3 API may have changed after an app update; see "X3 API changes" in the README.'
+        : '';
+    throw new Error(`Upstream X3 sync request failed (HTTP ${res.status}).${hint}`);
   }
   return (await res.json()) as T;
 }
@@ -630,6 +634,7 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
           rawUpdates.map((u) => u.id).filter((id): id is string => typeof id === 'string')
         );
 
+        let written = rawUpdates.length; // records actually stored (downgrades are skipped)
         if (table === 'exerciseConfig') {
           await store.upsertExerciseConfigs(rawUpdates.map(toCompactExerciseConfig), safeDeletes);
         } else if (table === 'workoutConfig') {
@@ -650,6 +655,7 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
             existingIdSets.exercise.add(item.exercise.id);
             return true;
           });
+          written = converted.length;
           await Promise.all([
             store.upsertExercises(
               converted.map((x) => x.exercise),
@@ -662,7 +668,7 @@ async function runSync(options: SyncOptions, timeBudgetMs: number): Promise<Sync
           ]);
         }
 
-        upserted[table] += rawUpdates.length;
+        upserted[table] += written;
         deleted[table] += safeDeletes.length;
 
         const nextCursor: SyncCursor = {
