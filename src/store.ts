@@ -25,6 +25,7 @@ const KEYS = {
   workouts: 'x3:workouts',
   exercises: 'x3:exercises',
   exerciseReps: 'x3:exercise_reps',
+  dataVersion: 'x3:data_version',
   oauthClientPrefix: 'x3:oauth:client:',
   oauthCodePrefix: 'x3:oauth:code:',
   oauthRefreshPrefix: 'x3:oauth:rt:',
@@ -166,6 +167,13 @@ export interface DataStore {
   getExercises(): Promise<Record<string, CompactExercise>>;
   upsertExercises(items: CompactExercise[], deletes: string[]): Promise<void>;
 
+  /**
+   * Changes whenever workouts, exercises or their configs change (any upsert or delete),
+   * so readers can reuse a cached dataset until it does. Read it before reading the data:
+   * a write that lands in between then shows up as a newer version on the next call.
+   */
+  getDataVersion(): Promise<number>;
+
   getExerciseRepsByIds(ids: string[]): Promise<Record<string, CompactRep[]>>;
   upsertExerciseReps(items: ExerciseRepsRecord[], deletes: string[]): Promise<void>;
 
@@ -252,6 +260,10 @@ function parseHashMap<T>(raw: Record<string, unknown> | null): Record<string, T>
   return result;
 }
 
+// Upstash rejects requests over 1 MB on its smaller plans; stay well under it.
+const PIPELINE_MAX_BYTES = 512 * 1024;
+const HSET_MAX_BYTES = 128 * 1024;
+
 class UpstashStore implements DataStore {
   readonly backend = 'upstash-redis' as const;
   private redis: Redis;
@@ -310,25 +322,67 @@ class UpstashStore implements DataStore {
     return parseHashMap<T>(raw);
   }
 
-  private async upsertHash<T extends { id: string }>(
+  /**
+   * Writes and deletes hash fields in as few HTTP round trips as possible: one pipeline per
+   * ~PIPELINE_MAX_BYTES of payload (Upstash caps request size), usually exactly one. With
+   * `bumpVersion`, the data version is incremented in the last request, after the writes.
+   */
+  private async writeHash(
     key: string,
-    items: T[],
-    deletes: string[]
+    fields: Array<[string, string]>,
+    deletes: string[],
+    bumpVersion: boolean
   ): Promise<void> {
-    if (items.length > 0) {
-      const chunkSize = 25;
-      for (let i = 0; i < items.length; i += chunkSize) {
-        const chunk = items.slice(i, i + chunkSize);
-        const payload: Record<string, string> = {};
-        for (const item of chunk) {
-          payload[item.id] = JSON.stringify(item);
-        }
-        await this.redis.hset(key, payload);
+    if (fields.length === 0 && deletes.length === 0) return;
+    let pipe = this.redis.pipeline();
+    let batch: Record<string, string> = {};
+    let batchBytes = 0;
+    let pipeBytes = 0;
+    let queued = 0;
+    const flushBatch = () => {
+      if (Object.keys(batch).length === 0) return;
+      pipe.hset(key, batch);
+      queued += 1;
+      batch = {};
+      batchBytes = 0;
+    };
+    for (const [field, value] of fields) {
+      const size = field.length + value.length;
+      if (batchBytes > 0 && batchBytes + size > HSET_MAX_BYTES) flushBatch();
+      if (pipeBytes > 0 && pipeBytes + size > PIPELINE_MAX_BYTES) {
+        flushBatch();
+        await pipe.exec();
+        pipe = this.redis.pipeline();
+        queued = 0;
+        pipeBytes = 0;
       }
+      batch[field] = value;
+      batchBytes += size;
+      pipeBytes += size;
     }
+    flushBatch();
     if (deletes.length > 0) {
-      await this.redis.hdel(key, ...deletes);
+      pipe.hdel(key, ...deletes);
+      queued += 1;
     }
+    if (bumpVersion) {
+      pipe.incr(KEYS.dataVersion);
+      queued += 1;
+    }
+    if (queued > 0) await pipe.exec();
+  }
+
+  private upsertHash<T extends { id: string }>(key: string, items: T[], deletes: string[]): Promise<void> {
+    return this.writeHash(
+      key,
+      items.map((item) => [item.id, JSON.stringify(item)]),
+      deletes,
+      true
+    );
+  }
+
+  async getDataVersion(): Promise<number> {
+    return Number((await this.redis.get<number>(KEYS.dataVersion)) ?? 0);
   }
 
   getExerciseConfigs() {
@@ -365,21 +419,14 @@ class UpstashStore implements DataStore {
     return parseHashMap<CompactRep[]>(raw);
   }
 
-  async upsertExerciseReps(items: ExerciseRepsRecord[], deletes: string[]) {
-    if (items.length > 0) {
-      const chunkSize = 20;
-      for (let i = 0; i < items.length; i += chunkSize) {
-        const chunk = items.slice(i, i + chunkSize);
-        const payload: Record<string, string> = {};
-        for (const item of chunk) {
-          payload[item.id] = JSON.stringify(item.reps);
-        }
-        await this.redis.hset(KEYS.exerciseReps, payload);
-      }
-    }
-    if (deletes.length > 0) {
-      await this.redis.hdel(KEYS.exerciseReps, ...deletes);
-    }
+  upsertExerciseReps(items: ExerciseRepsRecord[], deletes: string[]) {
+    // Reps aren't part of the cached dataset (they're read per workout), so no version bump.
+    return this.writeHash(
+      KEYS.exerciseReps,
+      items.map((item) => [item.id, JSON.stringify(item.reps)]),
+      deletes,
+      false
+    );
   }
 
   async getOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
@@ -449,6 +496,7 @@ interface LocalFileDb {
   oauthCodes: Record<string, OAuthCodeRecord>;
   oauthRefreshJtis: Record<string, number>;
   revocationEpoch: number;
+  dataVersion: number;
 }
 
 const EMPTY_LOCAL_DB: LocalFileDb = {
@@ -464,6 +512,7 @@ const EMPTY_LOCAL_DB: LocalFileDb = {
   oauthCodes: {},
   oauthRefreshJtis: {},
   revocationEpoch: 0,
+  dataVersion: 0,
 };
 
 /**
@@ -573,6 +622,7 @@ export class LocalFileStore implements DataStore {
     await this.mutate((db) => {
       for (const item of items) db.exerciseConfigs[item.id] = item;
       for (const id of deletes) delete db.exerciseConfigs[id];
+      if (items.length > 0 || deletes.length > 0) db.dataVersion += 1;
     });
   }
 
@@ -583,6 +633,7 @@ export class LocalFileStore implements DataStore {
     await this.mutate((db) => {
       for (const item of items) db.workoutConfigs[item.id] = item;
       for (const id of deletes) delete db.workoutConfigs[id];
+      if (items.length > 0 || deletes.length > 0) db.dataVersion += 1;
     });
   }
 
@@ -593,6 +644,7 @@ export class LocalFileStore implements DataStore {
     await this.mutate((db) => {
       for (const item of items) db.workouts[item.id] = item;
       for (const id of deletes) delete db.workouts[id];
+      if (items.length > 0 || deletes.length > 0) db.dataVersion += 1;
     });
   }
 
@@ -603,7 +655,12 @@ export class LocalFileStore implements DataStore {
     await this.mutate((db) => {
       for (const item of items) db.exercises[item.id] = item;
       for (const id of deletes) delete db.exercises[id];
+      if (items.length > 0 || deletes.length > 0) db.dataVersion += 1;
     });
+  }
+
+  getDataVersion() {
+    return this.view((db) => db.dataVersion);
   }
 
   getExerciseRepsByIds(ids: string[]) {

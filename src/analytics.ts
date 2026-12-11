@@ -1,4 +1,4 @@
-import { getStore } from './store.js';
+import { getStore, type DataStore } from './store.js';
 import type {
   CompactExercise,
   CompactWorkout,
@@ -105,10 +105,59 @@ function buildSwappedConfigIdMap(
   return overrides;
 }
 
+/**
+ * The hydrated dataset, kept per store between tool calls on a warm instance. Each call
+ * reads only the store's data version (one small GET) and reuses the dataset until a sync
+ * or delete changes it, instead of pulling every workout and exercise from Redis.
+ * MAX_DATASET_CACHE_AGE_MS bounds staleness from any write that bypassed the version
+ * (e.g. an older deployment still finishing a background sync).
+ */
+const MAX_DATASET_CACHE_AGE_MS = 10 * 60 * 1000;
+interface DatasetCacheEntry {
+  key: string;
+  loadedAt: number;
+  dataset: Promise<Dataset>;
+}
+const datasetCache = new WeakMap<DataStore, DatasetCacheEntry>();
+
+/** Freezes the cached dataset so a tool that mutates it fails loudly instead of corrupting later calls. */
+function deepFreeze<T>(value: T, seen = new Set<object>()): T {
+  if (value && typeof value === 'object' && !seen.has(value)) {
+    seen.add(value);
+    for (const v of Object.values(value)) deepFreeze(v, seen);
+    Object.freeze(value);
+  }
+  return value;
+}
+
 export async function loadDataset(
   swappedPairs: ReadonlyArray<readonly [string, string]> = SWAPPED_EXERCISE_PAIRS
 ): Promise<Dataset> {
   const store = getStore();
+  // Read the version before the data: a write landing in between is then picked up next call.
+  const version = await store.getDataVersion();
+  const key = JSON.stringify([version, getUserTimeZone(), swappedPairs]);
+  const cached = datasetCache.get(store);
+  if (cached && cached.key === key && Date.now() - cached.loadedAt < MAX_DATASET_CACHE_AGE_MS) {
+    return cached.dataset;
+  }
+  // Parallel tool calls share one load rather than each fetching everything.
+  const entry: DatasetCacheEntry = {
+    key,
+    loadedAt: Date.now(),
+    dataset: readDataset(store, swappedPairs).then((ds) => deepFreeze(ds)),
+  };
+  datasetCache.set(store, entry);
+  entry.dataset.catch(() => {
+    if (datasetCache.get(store) === entry) datasetCache.delete(store);
+  });
+  return entry.dataset;
+}
+
+async function readDataset(
+  store: DataStore,
+  swappedPairs: ReadonlyArray<readonly [string, string]>
+): Promise<Dataset> {
   const [exerciseConfigs, workoutConfigs, rawWorkouts, rawExercises] = await Promise.all([
     store.getExerciseConfigs(),
     store.getWorkoutConfigs(),
