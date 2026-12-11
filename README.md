@@ -136,7 +136,7 @@ Computed per exercise from your latest up-to-3 sets on the current band:
   - **No-downgrade guard:** Prevents a corrupt `0`-rep cloud payload from overwriting an existing cached exercise with recorded reps.
 - **Security Hardening (`src/oauth.ts`, `src/store.ts`, `server.ts`):**
   - Built-in single-user **OAuth 2.1 + PKCE S256 + Dynamic Client Registration** (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`), plus direct `Authorization: Bearer <MCP_API_KEY>` support.
-  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id`/`https://` redirect URI validation, atomic single-use auth codes & refresh token rotation (a replayed refresh token is rejected without revoking the rest of the session), Redis rate limiting per client IP (taken from forwarding headers only when a trusted proxy sets them: Vercel's edge, or your own proxy with `MCP_TRUST_PROXY=true`) plus global caps: after 20 wrong passphrases in an hour from any mix of IPs, `/oauth/authorize` locks for the rest of that hour (even the right passphrase is refused, so the lock can't be used to confirm a guess; already-connected clients and `MCP_API_KEY` keep working). Authentication fails closed: a deployment missing its secrets rejects every request rather than serving data, and the only way to run without auth is setting `MCP_ALLOW_UNAUTHENTICATED=true` explicitly. Optional `MCP_DISABLE_DCR=true` to freeze client registration once connected, and `npm run revoke-tokens` to revoke every issued OAuth token at once (see [Revoking Access & Rotating Keys](#revoking-access--rotating-keys)).
+  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id`/`https://` redirect URI validation, atomic single-use auth codes & refresh token rotation (a replayed refresh token is rejected without revoking the rest of the session), Redis rate limiting per client IP (taken from forwarding headers only when a trusted proxy sets them: Vercel's edge, or your own proxy with `MCP_TRUST_PROXY=true`) plus global caps: after 20 wrong passphrases in an hour from any mix of IPs, `/oauth/authorize` locks for the rest of that hour (even the right passphrase is refused, so the lock can't be used to confirm a guess; already-connected clients and `MCP_API_KEY` keep working). OAuth tokens are signed with `MCP_API_KEY` only, never the passphrase, so a token can't be used to guess a short passphrase offline (a deployment with only `MCP_PASSPHRASE` set refuses OAuth until `MCP_API_KEY` is added). Authentication fails closed: a deployment missing its secrets rejects every request rather than serving data, and the only way to run without auth is setting `MCP_ALLOW_UNAUTHENTICATED=true` explicitly. Optional `MCP_DISABLE_DCR=true` to freeze client registration once connected, and `npm run revoke-tokens` to revoke every issued OAuth token at once (see [Revoking Access & Rotating Keys](#revoking-access--rotating-keys)).
   - Upstream X3 Auth0 tokens (`x3:auth`) are encrypted at rest in Redis with **AES-256-GCM** (HKDF key derived from a dedicated `X3_TOKEN_ENCRYPTION_KEY`, independent of `MCP_API_KEY`) and auto-refresh on demand whenever the 30-day access token nears expiry.
   - All Redis keys are namespaced under `x3:*`, so this server can safely share a free Upstash Redis database alongside other personal MCP servers.
 
@@ -162,7 +162,7 @@ X3 Force does not publish a public developer API, so you pull your initial Auth0
 
 ```bash
 npm run typecheck        # TypeScript strict check
-npm test                 # 68 unit tests (physics, analytics, baseline centering, workout vs. typical, security, auth hardening, sync safety, sync latency, concurrency, key rotation)
+npm test                 # 71 unit tests (physics, analytics, baseline centering, workout vs. typical, security, auth hardening, sync safety, sync latency, concurrency, key rotation)
 npm run test:sync        # syncs full workout history into .local-cache (or Upstash if configured)
 npm run test:mcp         # end-to-end OAuth 2.1 + PKCE + MCP smoke test
 npm run dev              # runs local server on http://localhost:3456
@@ -188,7 +188,7 @@ npm run dev              # runs local server on http://localhost:3456
    ```bash
    npx vercel env add X3_ACCESS_TOKEN production --sensitive
    npx vercel env add X3_REFRESH_TOKEN production --sensitive
-   npx vercel env add MCP_API_KEY production --sensitive
+   npx vercel env add MCP_API_KEY production --sensitive              # required: random, e.g. openssl rand -hex 32
    npx vercel env add X3_TOKEN_ENCRYPTION_KEY production --sensitive
    npx vercel env add MCP_PASSPHRASE production --sensitive
    npx vercel env add USER_TIMEZONE production   # e.g. America/New_York (default: America/Los_Angeles)

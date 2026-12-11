@@ -71,6 +71,74 @@ describe('Auth hardening', () => {
     });
   });
 
+  describe('the passphrase never signs tokens (#10)', () => {
+    /** An access token shaped exactly like the server's, HMAC-signed with `secret`. */
+    function forgeAccessToken(secret: string): string {
+      const now = Math.floor(Date.now() / 1000);
+      const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+      const body = Buffer.from(
+        JSON.stringify({ sub: 'x3-owner', typ: 'access', cid: 'c', scope: 'workouts:read', ver: 0, iat: now, exp: now + 3600 })
+      ).toString('base64url');
+      const sig = crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest('base64url');
+      return `${header}.${body}.${sig}`;
+    }
+
+    it('rejects a token signed with the passphrase, so guessing it offline buys nothing', async () => {
+      delete process.env.MCP_API_KEY;
+      assert.equal(await mcpStatus(forgeAccessToken(PASSPHRASE)), 401);
+      process.env.MCP_API_KEY = 'test-api-key-0123456789abcdef0123456789abcdef';
+      assert.equal(await mcpStatus(forgeAccessToken(PASSPHRASE)), 401);
+    });
+
+    it('accepts tokens signed with MCP_API_KEY whatever the passphrase is', async () => {
+      const token = forgeAccessToken(process.env.MCP_API_KEY!);
+      assert.equal(await mcpStatus(token), 405);
+      process.env.MCP_PASSPHRASE = 'a-different-passphrase';
+      assert.equal(await mcpStatus(token), 405, 'changing the passphrase does not log clients out');
+    });
+
+    it('with only MCP_PASSPHRASE set, OAuth refuses to start instead of issuing passphrase-signed tokens', async () => {
+      const reg = (await (
+        await app.request(`${BASE}/oauth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ client_name: 'Test', redirect_uris: [REDIRECT_URI] }),
+        })
+      ).json()) as { client_id: string };
+      const q = new URLSearchParams({
+        client_id: reg.client_id,
+        redirect_uri: REDIRECT_URI,
+        code_challenge: crypto.createHash('sha256').update('v'.repeat(43)).digest('base64url'),
+        code_challenge_method: 'S256',
+      });
+      const page = await app.request(`${BASE}/oauth/authorize?${q}`);
+      const cookie = page.headers.get('set-cookie')!.split(';')[0];
+      const csrf = (await page.text()).match(/name="csrf_token" value="([^"]+)"/)![1];
+
+      delete process.env.MCP_API_KEY;
+
+      const getRes = await app.request(`${BASE}/oauth/authorize?${q}`);
+      assert.equal(getRes.status, 500);
+      assert.match(await getRes.text(), /MCP_API_KEY/);
+
+      const postRes = await app.request(`${BASE}/oauth/authorize`, {
+        method: 'POST',
+        headers: { cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ ...Object.fromEntries(q), csrf_token: csrf, passphrase: PASSPHRASE }).toString(),
+      });
+      assert.equal(postRes.status, 500, 'the right passphrase gets no code');
+      assert.equal(postRes.headers.get('location'), null);
+
+      const tokRes = await app.request(`${BASE}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: 'x' }).toString(),
+      });
+      assert.equal(tokRes.status, 500);
+      assert.equal(((await tokRes.json()) as { error: string }).error, 'server_error');
+    });
+  });
+
   describe('client IP for rate limits (#8)', () => {
     it('ignores X-Forwarded-For off Vercel, so rotating it does not bypass the per-IP limit', async () => {
       const statuses: number[] = [];

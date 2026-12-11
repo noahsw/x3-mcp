@@ -25,12 +25,26 @@ const DCR_IP_LIMIT = 10;
 const DCR_GLOBAL_LIMIT = 50;
 const DCR_WINDOW_SEC = 60 * 60;
 
+/** Shorter than this, an MCP_API_KEY is logged as weak (it still works). */
+const MIN_SIGNING_KEY_LENGTH = 32;
+const OAUTH_NOT_CONFIGURED =
+  'OAuth is disabled: set MCP_API_KEY (a long random secret, e.g. `openssl rand -hex 32`). ' +
+  'It signs OAuth tokens; MCP_PASSPHRASE alone is not used for signing.';
+
+/**
+ * OAuth tokens are signed with MCP_API_KEY only. The passphrase is never a fallback:
+ * it is typed by hand, so it is often short or memorable, and anyone holding a token
+ * signed with it could guess it offline at billions of tries per second, then mint
+ * their own tokens. The rate limits on /oauth/authorize don't slow an offline guess.
+ */
 function getSigningSecret(): string {
-  const secret = process.env.MCP_API_KEY?.trim() || process.env.MCP_PASSPHRASE?.trim();
-  if (!secret) {
-    throw new Error('MCP_API_KEY or MCP_PASSPHRASE must be set in production.');
-  }
+  const secret = process.env.MCP_API_KEY?.trim();
+  if (!secret) throw new Error(OAUTH_NOT_CONFIGURED);
   return secret;
+}
+
+function isOAuthConfigured(): boolean {
+  return Boolean(process.env.MCP_API_KEY?.trim());
 }
 
 function getExpectedPassphrase(): string {
@@ -55,8 +69,20 @@ function warnOnAuthConfigOnce(): void {
   warnedAuthConfig = true;
   if (!isAuthEnabled()) {
     console.warn('[auth] MCP_ALLOW_UNAUTHENTICATED=true: /mcp is open to anyone who can reach this server.');
-  } else if (!process.env.MCP_API_KEY?.trim() && !process.env.MCP_PASSPHRASE?.trim()) {
-    console.error('[auth] Neither MCP_API_KEY nor MCP_PASSPHRASE is set: every /mcp request will be rejected.');
+    return;
+  }
+  const apiKey = process.env.MCP_API_KEY?.trim();
+  if (!apiKey) {
+    console.error(
+      process.env.MCP_PASSPHRASE?.trim()
+        ? `[auth] MCP_PASSPHRASE is set but MCP_API_KEY is not. ${OAUTH_NOT_CONFIGURED} Every /mcp request will be rejected.`
+        : '[auth] Neither MCP_API_KEY nor MCP_PASSPHRASE is set: every /mcp request will be rejected.'
+    );
+  } else if (apiKey.length < MIN_SIGNING_KEY_LENGTH) {
+    console.warn(
+      `[auth] MCP_API_KEY is shorter than ${MIN_SIGNING_KEY_LENGTH} characters. It signs OAuth tokens, so a ` +
+        'short or guessable key can be recovered offline from any issued token. Use `openssl rand -hex 32`.'
+    );
   }
 }
 
@@ -417,6 +443,11 @@ export function registerOAuthRoutes(app: Hono): void {
       return c.text('PKCE S256 code_challenge is required', 400);
     }
 
+    if (!isOAuthConfigured()) {
+      warnOnAuthConfigOnce();
+      return c.text(OAUTH_NOT_CONFIGURED, 500);
+    }
+
     const csrfToken = crypto.randomBytes(32).toString('base64url');
     const isHttps = getOrigin(c).startsWith('https://');
     setCookie(c, CSRF_COOKIE_NAME, csrfToken, {
@@ -485,12 +516,12 @@ export function registerOAuthRoutes(app: Hono): void {
       return c.text('PKCE S256 code_challenge is required', 400);
     }
 
-    let expected: string;
-    try {
-      expected = getExpectedPassphrase();
-    } catch {
-      return c.text('Server is missing MCP_PASSPHRASE / MCP_API_KEY configuration.', 500);
+    // No signing key means no token could be issued, so don't check (or count) the passphrase.
+    if (!isOAuthConfigured()) {
+      warnOnAuthConfigOnce();
+      return c.text(OAUTH_NOT_CONFIGURED, 500);
     }
+    const expected = getExpectedPassphrase();
 
     // Global lockout, checked before the passphrase so a correct guess during a lockout
     // is indistinguishable from a wrong one.
@@ -544,6 +575,11 @@ export function registerOAuthRoutes(app: Hono): void {
   // OAuth 2.1 Token endpoint (rate-limited, strict PKCE + single-use refresh rotation)
   app.post('/oauth/token', async (c) => {
     setNoStoreHeaders(c);
+
+    if (!isOAuthConfigured()) {
+      warnOnAuthConfigOnce();
+      return c.json({ error: 'server_error', error_description: OAUTH_NOT_CONFIGURED }, 500);
+    }
 
     const ip = getClientIp(c);
     const hits = await getStore().incrementRateLimit(`tok:${ip}`, 900);
