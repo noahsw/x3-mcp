@@ -130,7 +130,7 @@ Computed per exercise from your latest up-to-3 sets on the current band:
   - **Incremental cursor sync, strictly sequential:** After a one-time initial backfill (~10–15 sequential pages), syncing a newly completed workout only pulls the 1–2 delta records since your saved cursor—essentially the same minimal footprint as opening the X3 Force app on your phone. Requests are strictly sequential (never parallel fan-out): a Redis lock ensures only one sync runs at a time even when an assistant fires several tool calls in parallel, and another lock serializes Auth0 token refreshes so a rotating refresh token is never exchanged twice.
 - **Non-Destructive Cloud Sync (`src/x3-sync.ts`):**
   - Strictly **merge-only** (`HSET` per record ID; never wipes Redis hashes). Each sync page is written in one pipelined Upstash request (split only past ~512 KB).
-  - **Cached reads:** a warm instance keeps your hydrated workout history in memory and, per tool call, reads only a small data-version counter from Redis that every write bumps. The full history (about 800 KB for two years of workouts) is re-read only after a sync or delete changes it, or after 10 minutes. Tool responses are compact JSON, 25–40% fewer tokens than indented.
+  - **Compact responses:** tool results are unindented JSON, 25–40% fewer tokens than indented.
   - **10s HTTP timeout + graceful fallback:** If `sync.jbcapp.com` is down or hangs, queries immediately serve your cached Upstash Redis history.
   - **Strict response validation:** Rejects `5xx`, empty `{}`, or malformed upstream payloads before touching Redis or sync cursors.
   - **Mass-delete circuit breaker:** Automatically blocks delete tombstones if an upstream glitch attempts to delete **> 3 existing cached workouts** or **> 15 existing exercises** in one sync. Blocked deletes aren't dropped: they're saved as *pending deletes* (the records stay cached), every tool response reports them under `syncStatus.pendingDeletes`, and you decide with `list_blocked_deletes` and `resolve_blocked_deletes` (`apply` if you really deleted those workouts in the X3 app, `keep` if it was a glitch). A pending delete clears itself if X3 later sends the record again or deletes it within the limit.
@@ -163,7 +163,7 @@ X3 Force does not publish a public developer API, so you pull your initial Auth0
 
 ```bash
 npm run typecheck        # TypeScript strict check
-npm test                 # 96 unit tests (physics, analytics, baseline centering, workout vs. typical, security, auth hardening, OAuth details, tool inputs, dataset cache, Upstash writes, sync safety, sync latency, concurrency, key rotation)
+npm test                 # 89 unit tests (physics, analytics, baseline centering, workout vs. typical, security, auth hardening, OAuth details, tool inputs, Upstash writes, sync safety, sync latency, concurrency, key rotation)
 npm run test:sync        # syncs full workout history into .local-cache (or Upstash if configured)
 npm run test:mcp         # end-to-end OAuth 2.1 + PKCE + MCP smoke test
 npm run dev              # runs local server on http://localhost:3456

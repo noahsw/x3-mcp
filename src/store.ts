@@ -25,7 +25,6 @@ const KEYS = {
   workouts: 'x3:workouts',
   exercises: 'x3:exercises',
   exerciseReps: 'x3:exercise_reps',
-  dataVersion: 'x3:data_version',
   oauthClientPrefix: 'x3:oauth:client:',
   oauthCodePrefix: 'x3:oauth:code:',
   oauthRefreshPrefix: 'x3:oauth:rt:',
@@ -166,13 +165,6 @@ export interface DataStore {
 
   getExercises(): Promise<Record<string, CompactExercise>>;
   upsertExercises(items: CompactExercise[], deletes: string[]): Promise<void>;
-
-  /**
-   * Changes whenever workouts, exercises or their configs change (any upsert or delete),
-   * so readers can reuse a cached dataset until it does. Read it before reading the data:
-   * a write that lands in between then shows up as a newer version on the next call.
-   */
-  getDataVersion(): Promise<number>;
 
   getExerciseRepsByIds(ids: string[]): Promise<Record<string, CompactRep[]>>;
   upsertExerciseReps(items: ExerciseRepsRecord[], deletes: string[]): Promise<void>;
@@ -324,15 +316,9 @@ class UpstashStore implements DataStore {
 
   /**
    * Writes and deletes hash fields in as few HTTP round trips as possible: one pipeline per
-   * ~PIPELINE_MAX_BYTES of payload (Upstash caps request size), usually exactly one. With
-   * `bumpVersion`, the data version is incremented in the last request, after the writes.
+   * ~PIPELINE_MAX_BYTES of payload (Upstash caps request size), usually exactly one.
    */
-  private async writeHash(
-    key: string,
-    fields: Array<[string, string]>,
-    deletes: string[],
-    bumpVersion: boolean
-  ): Promise<void> {
+  private async writeHash(key: string, fields: Array<[string, string]>, deletes: string[]): Promise<void> {
     if (fields.length === 0 && deletes.length === 0) return;
     let pipe = this.redis.pipeline();
     let batch: Record<string, string> = {};
@@ -365,10 +351,6 @@ class UpstashStore implements DataStore {
       pipe.hdel(key, ...deletes);
       queued += 1;
     }
-    if (bumpVersion) {
-      pipe.incr(KEYS.dataVersion);
-      queued += 1;
-    }
     if (queued > 0) await pipe.exec();
   }
 
@@ -376,13 +358,8 @@ class UpstashStore implements DataStore {
     return this.writeHash(
       key,
       items.map((item) => [item.id, JSON.stringify(item)]),
-      deletes,
-      true
+      deletes
     );
-  }
-
-  async getDataVersion(): Promise<number> {
-    return Number((await this.redis.get<number>(KEYS.dataVersion)) ?? 0);
   }
 
   getExerciseConfigs() {
@@ -420,12 +397,10 @@ class UpstashStore implements DataStore {
   }
 
   upsertExerciseReps(items: ExerciseRepsRecord[], deletes: string[]) {
-    // Reps aren't part of the cached dataset (they're read per workout), so no version bump.
     return this.writeHash(
       KEYS.exerciseReps,
       items.map((item) => [item.id, JSON.stringify(item.reps)]),
-      deletes,
-      false
+      deletes
     );
   }
 
@@ -496,7 +471,6 @@ interface LocalFileDb {
   oauthCodes: Record<string, OAuthCodeRecord>;
   oauthRefreshJtis: Record<string, number>;
   revocationEpoch: number;
-  dataVersion: number;
 }
 
 const EMPTY_LOCAL_DB: LocalFileDb = {
@@ -512,7 +486,6 @@ const EMPTY_LOCAL_DB: LocalFileDb = {
   oauthCodes: {},
   oauthRefreshJtis: {},
   revocationEpoch: 0,
-  dataVersion: 0,
 };
 
 /**
@@ -622,7 +595,6 @@ export class LocalFileStore implements DataStore {
     await this.mutate((db) => {
       for (const item of items) db.exerciseConfigs[item.id] = item;
       for (const id of deletes) delete db.exerciseConfigs[id];
-      if (items.length > 0 || deletes.length > 0) db.dataVersion += 1;
     });
   }
 
@@ -633,7 +605,6 @@ export class LocalFileStore implements DataStore {
     await this.mutate((db) => {
       for (const item of items) db.workoutConfigs[item.id] = item;
       for (const id of deletes) delete db.workoutConfigs[id];
-      if (items.length > 0 || deletes.length > 0) db.dataVersion += 1;
     });
   }
 
@@ -644,7 +615,6 @@ export class LocalFileStore implements DataStore {
     await this.mutate((db) => {
       for (const item of items) db.workouts[item.id] = item;
       for (const id of deletes) delete db.workouts[id];
-      if (items.length > 0 || deletes.length > 0) db.dataVersion += 1;
     });
   }
 
@@ -655,12 +625,7 @@ export class LocalFileStore implements DataStore {
     await this.mutate((db) => {
       for (const item of items) db.exercises[item.id] = item;
       for (const id of deletes) delete db.exercises[id];
-      if (items.length > 0 || deletes.length > 0) db.dataVersion += 1;
     });
-  }
-
-  getDataVersion() {
-    return this.view((db) => db.dataVersion);
   }
 
   getExerciseRepsByIds(ids: string[]) {
