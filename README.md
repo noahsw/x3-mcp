@@ -15,7 +15,7 @@ Built with **Hono** + **Upstash Redis** to run completely free within **Vercel H
 | `get_strength_index` | Lift-by-lift deep dive | Chronological set-by-set `effectiveForce`, rolling Strength Handicap, `handicapBreakdown` (`kept` / `droppedHigh` / `droppedLow`), tempo split, curve fullness, and `byBand` breakdown |
 | `list_workouts` | Daily coaching & frequency analysis | Workouts filtered by date/type, including per-exercise `effectiveForce`, `effectiveReps`, `fullReps`, `partialReps`, and exercise-level notes |
 | `get_workout_details` | Rep-by-rep fatigue inspection | Full rep-by-rep `peakForce`, `meanForce`, `concentricSec`, `eccentricSec`, `forceFullness`, `timeAbove80PctPeakSec`, and `isFullRep` for one workout |
-| `get_exercise_trends` | Historical lift trends | PRs, early-vs-recent averages, band breakdown, and full set history |
+| `get_exercise_trends` | Historical lift trends | PRs, early-vs-recent averages, band breakdown, and full set history for one lift (a name matching several, like `press`, returns the candidates instead of mixing them) |
 | `compare_periods` | Month-to-month / block comparisons | Side-by-side frequency, volume, and **median + per-band median** `effectiveForce` deltas across two date ranges |
 | `sync_workouts` | Manual refresh | Forces an immediate incremental sync with the X3 Force cloud (normally runs automatically every 2 minutes) |
 
@@ -99,7 +99,7 @@ Each active lift's rolling Strength Index rolls up into 8 muscle groups → **Pu
 - **Overall X3 Strength Score:** Average of Push, Pull, and Legs (`100` = rolling baseline).
 - **Split Squat Symmetry:** Compares current `effectiveForce` of `Split Squat (L)` vs. `Split Squat (R)` (`leftVsRightDiffPct` and `strongerSide`).
 
-*(Want to include Front Squat or customize weights? Edit `X3_MUSCLE_MAP` in `src/analytics.ts`.)*
+*(Want to include Front Squat or customize weights? Edit `X3_MUSCLE_MAP` in `src/analytics.ts`.)* The map matches lifts by name, so if X3 renames a lift it would silently drop out of every score; instead, `get_muscle_strength` lists it in `unmappedExercises` (and the pattern that no longer matches in `unmatchedPatterns`) with a `mappingWarning`.
 
 ---
 
@@ -136,7 +136,7 @@ Computed per exercise from your latest up-to-3 sets on the current band:
   - **No-downgrade guard:** Prevents a corrupt `0`-rep cloud payload from overwriting an existing cached exercise with recorded reps.
 - **Security Hardening (`src/oauth.ts`, `src/store.ts`, `server.ts`):**
   - Built-in single-user **OAuth 2.1 + PKCE S256 + Dynamic Client Registration** (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token`), plus direct `Authorization: Bearer <MCP_API_KEY>` support.
-  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id`/`https://` redirect URI validation, atomic single-use auth codes & refresh token rotation (a replayed refresh token is rejected without revoking the rest of the session), Redis rate limiting per client IP (taken from forwarding headers only when a trusted proxy sets them: Vercel's edge, or your own proxy with `MCP_TRUST_PROXY=true`) plus global caps: after 20 wrong passphrases in an hour from any mix of IPs, `/oauth/authorize` locks for the rest of that hour (even the right passphrase is refused, so the lock can't be used to confirm a guess; already-connected clients and `MCP_API_KEY` keep working). OAuth tokens are signed with `MCP_API_KEY` only, never the passphrase, so a token can't be used to guess a short passphrase offline (a deployment with only `MCP_PASSPHRASE` set refuses OAuth until `MCP_API_KEY` is added). Authentication fails closed: a deployment missing its secrets rejects every request rather than serving data, and the only way to run without auth is setting `MCP_ALLOW_UNAUTHENTICATED=true` explicitly. Optional `MCP_DISABLE_DCR=true` to freeze client registration once connected, and `npm run revoke-tokens` to revoke every issued OAuth token at once (see [Revoking Access & Rotating Keys](#revoking-access--rotating-keys)).
+  - Timing-safe secret checks, CSRF cookie + `Origin` checks, strict `client_id` and redirect URI validation (`https://`, or `http://` on `127.0.0.1`, `[::1]` or `localhost` on any port for native and CLI clients), a single fixed `workouts:read` scope (a requested scope is never echoed into tokens), refresh tokens bound to the client they were issued to (a registration lives as long as its newest refresh token, so a connected client never expires out from under you, even with `MCP_DISABLE_DCR`), secret comparisons that don't leak the passphrase's length, atomic single-use auth codes & refresh token rotation (a replayed refresh token is rejected without revoking the rest of the session), Redis rate limiting per client IP (taken from forwarding headers only when a trusted proxy sets them: Vercel's edge, or your own proxy with `MCP_TRUST_PROXY=true`) plus global caps: after 20 wrong passphrases in an hour from any mix of IPs, `/oauth/authorize` locks for the rest of that hour (even the right passphrase is refused, so the lock can't be used to confirm a guess; already-connected clients and `MCP_API_KEY` keep working). OAuth tokens are signed with `MCP_API_KEY` only, never the passphrase, so a token can't be used to guess a short passphrase offline (a deployment with only `MCP_PASSPHRASE` set refuses OAuth until `MCP_API_KEY` is added). Authentication fails closed: a deployment missing its secrets rejects every request rather than serving data, and the only way to run without auth is setting `MCP_ALLOW_UNAUTHENTICATED=true` explicitly. Optional `MCP_DISABLE_DCR=true` to freeze client registration once connected, and `npm run revoke-tokens` to revoke every issued OAuth token at once (see [Revoking Access & Rotating Keys](#revoking-access--rotating-keys)).
   - Upstream X3 Auth0 tokens (`x3:auth`) are encrypted at rest in Redis with **AES-256-GCM** (HKDF key derived from a dedicated `X3_TOKEN_ENCRYPTION_KEY`, independent of `MCP_API_KEY`) and auto-refresh on demand whenever the 30-day access token nears expiry.
   - All Redis keys are namespaced under `x3:*`, so this server can safely share a free Upstash Redis database alongside other personal MCP servers.
 
@@ -162,7 +162,7 @@ X3 Force does not publish a public developer API, so you pull your initial Auth0
 
 ```bash
 npm run typecheck        # TypeScript strict check
-npm test                 # 71 unit tests (physics, analytics, baseline centering, workout vs. typical, security, auth hardening, sync safety, sync latency, concurrency, key rotation)
+npm test                 # 85 unit tests (physics, analytics, baseline centering, workout vs. typical, security, auth hardening, OAuth details, tool inputs, sync safety, sync latency, concurrency, key rotation)
 npm run test:sync        # syncs full workout history into .local-cache (or Upstash if configured)
 npm run test:mcp         # end-to-end OAuth 2.1 + PKCE + MCP smoke test
 npm run dev              # runs local server on http://localhost:3456
@@ -231,3 +231,14 @@ Three secrets, each with one job, so you can revoke one without breaking the oth
 - **Timezone:** Set `USER_TIMEZONE` (any IANA zone like `America/Chicago`, `Europe/London`).
 - **Muscle Mapping:** Edit `X3_MUSCLE_MAP` in `src/analytics.ts` to adjust muscle weights or include Front Squat.
 - **Swapped-Slot Data Fixes:** If you ever accidentally log two lifts under swapped exercise slots in the X3 app (e.g., Split Squat L and R), add the exercise ID pair to `SWAPPED_EXERCISE_PAIRS` in `src/analytics.ts`—corrections are applied at read time so they survive future resyncs.
+
+### 6. X3 API Changes
+
+X3 has no public API. This server reads your data through the same private backend the iOS app uses (`sync.jbcapp.com`, Auth0 at `auth.jaquishbiomedical.com`) and identifies itself as the app. Jaquish Biomedical doesn't document or support that use; check their terms before relying on it.
+
+An app update can change what the backend accepts. When that happens, sync errors end with *"The private X3 API may have changed after an app update"* and tools keep answering from the cache. To fix it without a code change, capture a fresh HAR from the current app (see step 1) and set:
+
+- `X3_USER_AGENT`: the app's `User-Agent` header (default `X3F/252 CFNetwork/3896.200.61 Darwin/27.2.0`).
+- `X3_AUTH0_CLIENT_ID`: the `client_id` in the app's Auth0 token request.
+
+If the request or response format itself changed, the parsing in `src/x3-sync.ts` needs updating.

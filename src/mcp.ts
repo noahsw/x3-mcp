@@ -17,6 +17,24 @@ import {
 import { getStore } from './store.js';
 import { ensureFreshData, listPendingDeletes, resolvePendingDeletes, syncWithX3 } from './x3-sync.js';
 
+/**
+ * A real calendar date in YYYY-MM-DD form: rejects 2026-02-31, unlike the regex alone. The
+ * calendar check is a refine so the advertised JSON schema stays a plain string pattern
+ * (no `format: date`, which some clients' function-calling schemas don't accept).
+ */
+const isoDate = () =>
+  z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .refine((d) => z.iso.date().safeParse(d).success, { message: 'Not a real calendar date (YYYY-MM-DD)' });
+
+/** A reversed range would otherwise silently return nothing or skew per-week rates. */
+function assertDateRange(startDate: string | undefined, endDate: string | undefined, what = 'startDate') {
+  if (startDate && endDate && startDate > endDate) {
+    throw new Error(`${what} ${startDate} is after its end date ${endDate}.`);
+  }
+}
+
 function jsonResult(data: unknown) {
   return {
     content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
@@ -73,14 +91,10 @@ export function createX3McpServer(): McpServer {
       description:
         'Lists X3 Force workouts with optional date range and workout type filters (e.g. "Push Day", "Pull Day"). Each workout includes duration, heart-rate summary, workout note, total force score, and every exercise performed with band, reps, fullReps, partialReps, effectiveReps, peakForce, cross-band effectiveForce, totalForceScore, and exercise-level note (for catching pain/tweak flags in one call). Each exercise also has vsTypicalSet (that set vs. the median of your prior sets of the lift, ~100 = a normal day, identical to get_strength_index), and each workout has workoutVsTypical: the median vsTypicalSet across its lifts, the steadiest one-number answer to "was this a good or bad day?". A single lift swings a few percent from noise alone, so judge the day by workoutVsTypical rather than by any one lift.',
       inputSchema: {
-        startDate: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/)
+        startDate: isoDate()
           .optional()
           .describe('Inclusive start date in YYYY-MM-DD format'),
-        endDate: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/)
+        endDate: isoDate()
           .optional()
           .describe('Inclusive end date in YYYY-MM-DD format'),
         workoutType: z
@@ -102,6 +116,7 @@ export function createX3McpServer(): McpServer {
     },
     async ({ startDate, endDate, workoutType, limit, order }) =>
       runTool('list_workouts', async () => {
+        assertDateRange(startDate, endDate);
         const freshness = await ensureFreshData();
         const dataset = await loadDataset();
         let list = filterByDateRange(dataset.workouts, startDate, endDate);
@@ -183,7 +198,7 @@ export function createX3McpServer(): McpServer {
         const dataset = await loadDataset();
         const workout = dataset.workoutsById[workoutId];
         if (!workout) {
-          return { error: `Workout not found: ${workoutId}` };
+          throw new Error(`Workout not found: ${workoutId}. Use an id from list_workouts.`);
         }
         const repsById = await getStore().getExerciseRepsByIds(workout.exercises.map((e) => e.id));
         const typical = computeTypicalSetComparisons(dataset, workout.exercises.map((e) => e.id));
@@ -206,20 +221,16 @@ export function createX3McpServer(): McpServer {
     {
       title: 'Get Exercise Trends & Progression',
       description:
-        'Analyzes longitudinal trends, personal records, early-vs-recent progression, band breakdown, and full set-by-set history for a specific X3 exercise (e.g. "Chest Press", "Deadlift", "Front Squat", "Bicep Curl", "Split Squat").',
+        'Analyzes longitudinal trends, personal records, early-vs-recent progression, band breakdown, and full set-by-set history for one X3 exercise (e.g. "Chest Press", "Deadlift", "Front Squat", "Bicep Curl", "Split Squat (L)"). If the name matches several exercises (e.g. "press"), returns ambiguous: true and matchingExercises instead of mixing them; call again with one of those names.',
       inputSchema: {
         exercise: z
           .string()
           .min(1)
           .describe('Exercise name or partial match (e.g. "chest press", "deadlift", "overhead press")'),
-        startDate: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/)
+        startDate: isoDate()
           .optional()
           .describe('Optional inclusive start date (YYYY-MM-DD)'),
-        endDate: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/)
+        endDate: isoDate()
           .optional()
           .describe('Optional inclusive end date (YYYY-MM-DD)'),
         bandFilter: z
@@ -234,6 +245,7 @@ export function createX3McpServer(): McpServer {
     },
     async ({ exercise, startDate, endDate, bandFilter, includeInaccurate }) =>
       runTool('get_exercise_trends', async () => {
+        assertDateRange(startDate, endDate);
         const freshness = await ensureFreshData();
         const dataset = await loadDataset();
         return {
@@ -271,14 +283,10 @@ export function createX3McpServer(): McpServer {
           .string()
           .optional()
           .describe('Optional band filter (e.g. "light gray", "paraforce", "white")'),
-        startDate: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/)
+        startDate: isoDate()
           .optional()
           .describe('Optional inclusive start date (YYYY-MM-DD)'),
-        endDate: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/)
+        endDate: isoDate()
           .optional()
           .describe('Optional inclusive end date (YYYY-MM-DD)'),
         excludeNotedSets: z
@@ -303,6 +311,7 @@ export function createX3McpServer(): McpServer {
       includeInaccurate,
     }) =>
       runTool('get_strength_index', async () => {
+        assertDateRange(startDate, endDate);
         const freshness = await ensureFreshData();
         const dataset = await loadDataset();
         return {
@@ -368,16 +377,18 @@ export function createX3McpServer(): McpServer {
       description:
         'Compares workout frequency, total force volume, and per-exercise median & mean effectiveForce (overall and broken down by exact band in byBand) across two date ranges (e.g. Oct vs. Nov-Dec). Prefer medianEffectiveForce and per-band medians for small-sample monthly comparisons (3-8 sets/month).',
       inputSchema: {
-        periodAStart: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('Baseline period start (YYYY-MM-DD)'),
-        periodAEnd: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('Baseline period end (YYYY-MM-DD)'),
-        periodBStart: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('Comparison period start (YYYY-MM-DD)'),
-        periodBEnd: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('Comparison period end (YYYY-MM-DD)'),
+        periodAStart: isoDate().describe('Baseline period start (YYYY-MM-DD)'),
+        periodAEnd: isoDate().describe('Baseline period end (YYYY-MM-DD)'),
+        periodBStart: isoDate().describe('Comparison period start (YYYY-MM-DD)'),
+        periodBEnd: isoDate().describe('Comparison period end (YYYY-MM-DD)'),
         periodALabel: z.string().optional().describe('Optional label for Period A'),
         periodBLabel: z.string().optional().describe('Optional label for Period B'),
       },
     },
     async ({ periodAStart, periodAEnd, periodBStart, periodBEnd, periodALabel, periodBLabel }) =>
       runTool('compare_periods', async () => {
+        assertDateRange(periodAStart, periodAEnd, 'periodAStart');
+        assertDateRange(periodBStart, periodBEnd, 'periodBStart');
         const freshness = await ensureFreshData();
         const dataset = await loadDataset();
         return {

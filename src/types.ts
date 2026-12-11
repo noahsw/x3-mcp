@@ -65,7 +65,7 @@ export interface CompactWorkout {
   id: string;
   createdAt: string;
   updatedAt: string;
-  date: string; // YYYY-MM-DD (UTC)
+  date: string; // YYYY-MM-DD: stored as the UTC date; loadDataset() replaces it with the USER_TIMEZONE date
   workoutConfigId: string;
   workoutName?: string;
   activeDurationSec: number;
@@ -102,7 +102,7 @@ export interface CompactExercise {
   exerciseName?: string;
   createdAt: string;
   updatedAt: string;
-  date: string; // YYYY-MM-DD (UTC)
+  date: string; // YYYY-MM-DD: stored as the UTC date; loadDataset() replaces it with the USER_TIMEZONE date
   bandType: string;
   bands: BandEntry[];
   bandLabel: string;

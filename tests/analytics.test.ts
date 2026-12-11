@@ -413,6 +413,47 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
     assert.ok(ms.symmetry);
     assert.equal(ms.symmetry.strongerSide, 'Left');
     assert.ok(ms.symmetry.leftVsRightDiffPct > 0);
+    assert.deepEqual(ms.unmappedExercises, []);
+    assert.deepEqual(ms.unmatchedPatterns, []);
+    assert.equal('mappingWarning' in ms, false);
+
+    // X3 renames a lift: it no longer feeds Back/Biceps, and the output says so
+    const renamed = sets.map((e) => (e.exerciseName === 'Bentover Row' ? { ...e, exerciseName: 'Bent-Over Row' } : e));
+    const ms2 = buildMuscleStrength(makeDataset(renamed), { baselineWindowDays: 90 });
+    assert.deepEqual(ms2.unmappedExercises, ['Bent-Over Row']);
+    assert.deepEqual(ms2.unmatchedPatterns, ['bentover row']);
+    assert.ok('mappingWarning' in ms2 && ms2.mappingWarning);
+  });
+
+  it('get_exercise_trends never mixes different exercises', () => {
+    const lift = (id: string, exerciseName: string, peakForce: number) =>
+      makeExercise({ id, workoutId: `w-${id}`, date: '2026-02-01', exerciseName, peakForce });
+    const ds = makeDataset([
+      lift('c', 'Chest Press', 300),
+      lift('o', 'Overhead Press', 180),
+      lift('k', 'Overhead Press (Kneeling)', 170),
+      lift('t', 'Tricep Press', 120),
+      lift('bd', 'Banded Deadlift', 250),
+      lift('d', 'Deadlift', 400),
+    ]);
+
+    const press = buildExerciseTrends(ds, { exercise: 'press' });
+    assert.ok('ambiguous' in press && press.ambiguous);
+    assert.deepEqual(press.matchingExercises, ['Chest Press', 'Overhead Press', 'Overhead Press (Kneeling)', 'Tricep Press']);
+
+    // An exact name wins over its variants
+    const ohp = buildExerciseTrends(ds, { exercise: 'overhead press' });
+    assert.ok('matchedExercises' in ohp);
+    assert.deepEqual(ohp.matchedExercises, ['Overhead Press']);
+    assert.equal(ohp.personalRecords.peakForce.value, 180);
+    const dl = buildExerciseTrends(ds, { exercise: 'Deadlift' }); // sorts after "Banded Deadlift"
+    assert.ok('matchedExercises' in dl);
+    assert.deepEqual(dl.matchedExercises, ['Deadlift']);
+
+    // A partial name that matches one exercise still works
+    const chest = buildExerciseTrends(ds, { exercise: 'chest' });
+    assert.ok('matchedExercises' in chest);
+    assert.deepEqual(chest.matchedExercises, ['Chest Press']);
   });
 
   it('formats workout dates in America/Los_Angeles (avoiding late-afternoon UTC rollover)', () => {

@@ -319,9 +319,30 @@ export function buildExerciseTrends(
     includeInaccurate?: boolean;
   }
 ) {
+  // Records and trends only make sense for one exercise. A partial query like "press" can
+  // match several (Chest, Overhead, Tricep Press); an exact name wins, otherwise ask.
+  const candidates = Array.from(
+    new Set(
+      dataset.exercises
+        .filter((ex) => ex.repCount > 0 && matchExerciseName(ex.exerciseName, params.exercise))
+        .map((ex) => ex.exerciseName)
+    )
+  ).sort();
+  const exact = candidates.find((name) => normalizeQuery(name) === normalizeQuery(params.exercise));
+  if (candidates.length > 1 && !exact) {
+    return {
+      query: params.exercise,
+      matchedCount: 0,
+      ambiguous: true,
+      matchingExercises: candidates,
+      message: `"${params.exercise}" matches ${candidates.length} exercises. Call again with one exact name from matchingExercises.`,
+    };
+  }
+  const target = exact ?? candidates[0];
+
   const matched = filterByDateRange(
     dataset.exercises.filter((ex) => {
-      if (!matchExerciseName(ex.exerciseName, params.exercise)) return false;
+      if (ex.exerciseName !== target) return false;
       if (ex.repCount <= 0) return false;
       if (!params.includeInaccurate && ex.isInaccurate) return false;
       if (
@@ -1154,6 +1175,15 @@ export function buildMuscleStrength(
     return matches[0];
   };
 
+  // The map matches lifts by name, so a renamed or new lift silently drops out of every
+  // score. Report both directions so the model (and you) can see when that happens.
+  const patterns = Array.from(new Set(X3_MUSCLE_MAP.flatMap((d) => d.contributors.map((c) => c.exercisePattern))));
+  const unmappedExercises = exerciseSummaries
+    .map((e) => e.exerciseName)
+    .filter((name) => !patterns.some((p) => matchExerciseName(name, p)))
+    .sort();
+  const unmatchedPatterns = patterns.filter((p) => !findExerciseForPattern(p));
+
   const muscles = X3_MUSCLE_MAP.map((def) => {
     const active = def.contributors
       .map((c) => {
@@ -1233,6 +1263,15 @@ export function buildMuscleStrength(
     baselineWindowDays,
     excludeNotedSets,
     excludedExercises: ['Front Squat'],
+    unmappedExercises,
+    unmatchedPatterns,
+    ...(unmappedExercises.length > 0 || unmatchedPatterns.length > 0
+      ? {
+          mappingWarning:
+            'Some lifts are not counted in any muscle score: unmappedExercises have data but match no muscle-map ' +
+            'pattern (renamed or new lifts), and unmatchedPatterns match no lift with data. Use get_strength_index for those lifts.',
+        }
+      : {}),
     muscles,
     symmetry,
     exercises: exerciseSummaries.sort((a, b) => b.rollingStrengthIndex - a.rollingStrengthIndex),

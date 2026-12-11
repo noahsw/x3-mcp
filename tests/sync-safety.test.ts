@@ -309,8 +309,28 @@ describe('Non-destructive X3 cloud sync safety guards', () => {
 
     const res = await syncWithX3({ fetchImpl });
     assert.equal(res.skippedDowngrades, 1);
+    assert.equal(res.upserted.exercise, 0, 'a skipped downgrade is not counted as stored');
     const saved = (await store.getExercises())['e-1'];
     assert.equal(saved.recordedRepCount, 20);
     assert.equal(saved.peakForce, 155);
+  });
+
+  it('identifies as X3_USER_AGENT when set, and says when X3 may have changed its API', async () => {
+    const seen: string[] = [];
+    const fetchImpl = async (_url: string, init?: RequestInit) => {
+      seen.push((init?.headers as Record<string, string>)['User-Agent']);
+      return new Response('gone', { status: 410 });
+    };
+    const saved = process.env.X3_USER_AGENT;
+    try {
+      await assert.rejects(syncWithX3({ fetchImpl }), /HTTP 410\)\. The private X3 API may have changed/);
+      process.env.X3_USER_AGENT = 'X3F/300 CFNetwork/9999 Darwin/30.0.0';
+      await assert.rejects(syncWithX3({ fetchImpl }));
+    } finally {
+      if (saved === undefined) delete process.env.X3_USER_AGENT;
+      else process.env.X3_USER_AGENT = saved;
+    }
+    assert.match(seen[0], /^X3F\/252 /, 'default');
+    assert.equal(seen[seen.length - 1], 'X3F/300 CFNetwork/9999 Darwin/30.0.0');
   });
 });
