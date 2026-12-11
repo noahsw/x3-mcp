@@ -37,7 +37,8 @@ function assertDateRange(startDate: string | undefined, endDate: string | undefi
 
 function jsonResult(data: unknown) {
   return {
-    content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+    // Compact: indentation is 25-40% of a response's size and costs tokens without helping the model.
+    content: [{ type: 'text' as const, text: JSON.stringify(data) }],
   };
 }
 

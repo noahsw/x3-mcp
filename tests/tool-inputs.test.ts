@@ -83,6 +83,13 @@ describe('Tool input validation and errors', () => {
     }
   });
 
+  it('responds with compact JSON (indentation only costs tokens)', async () => {
+    const r = await call('list_workouts', { limit: 5 });
+    assert.equal(r.failed, false, r.text);
+    assert.ok(!r.text.includes('\n'), r.text.slice(0, 80));
+    assert.ok('workouts' in JSON.parse(r.text));
+  });
+
   it('get_workout_details marks an unknown workout as an error', async () => {
     const r = await call('get_workout_details', { workoutId: 'no-such-workout' });
     assert.equal(r.failed, true);
