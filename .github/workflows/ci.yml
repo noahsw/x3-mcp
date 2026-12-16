@@ -6,11 +6,19 @@ on:
   pull_request:
     branches: [main]
 
+# The job only reads the code; the token it gets can't push, comment or touch anything else.
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
+      # GitHub's own actions, on major-version tags. Pin to commit SHAs if this job ever
+      # gets secrets, write access or a deploy step.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
