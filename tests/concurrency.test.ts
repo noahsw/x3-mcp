@@ -3,11 +3,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import app from '../server.js';
-import { LocalFileStore, setStoreForTesting } from '../src/store.js';
+import { getStore, LocalFileStore, setStoreForTesting, type DataStore } from '../src/store.js';
 import { getValidX3AccessToken } from '../src/x3-auth.js';
 import { syncWithX3 } from '../src/x3-sync.js';
+import { redisSkipReason, startTestRedis, type TestRedis } from './helpers/upstash-redis.js';
 
 const BASE = 'https://x3-mcp.example.test';
 const REDIRECT_URI = 'https://client.example.test/oauth-redirect';
@@ -33,17 +34,36 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-describe('Concurrency safety (parallel tool calls / serverless invocations)', () => {
+const redisSkip = redisSkipReason();
+let redis: TestRedis | undefined;
+before(async () => {
+  if (!redisSkip) redis = await startTestRedis();
+});
+after(async () => {
+  await redis?.stop();
+});
+
+// Production runs on Upstash, where these races are decided by Redis, so every race runs on both stores.
+const BACKENDS = [
+  { name: 'LocalFileStore', skip: undefined as string | undefined },
+  { name: 'UpstashStore on Redis', skip: redisSkip ?? undefined },
+];
+
+for (const backend of BACKENDS)
+describe(`Concurrency safety (parallel tool calls / serverless invocations): ${backend.name}`, { skip: backend.skip }, () => {
   let tmpDir: string;
-  let storeFile: string;
-  let store: LocalFileStore;
+  let store: DataStore;
   const savedEnv: Record<string, string | undefined> = {};
 
   beforeEach(async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'x3-concurrency-'));
-    storeFile = path.join(tmpDir, 'store.json');
-    store = new LocalFileStore(storeFile);
-    setStoreForTesting(store);
+    if (backend.name === 'LocalFileStore') {
+      store = new LocalFileStore(path.join(tmpDir, 'store.json'));
+      setStoreForTesting(store);
+    } else {
+      await redis!.useAsStore();
+      store = getStore();
+    }
     for (const k of ENV_KEYS) savedEnv[k] = process.env[k];
     process.env.MCP_API_KEY = 'test-api-key-0123456789abcdef0123456789abcdef';
     process.env.MCP_PASSPHRASE = 'test-passphrase-super-secret';
@@ -51,6 +71,7 @@ describe('Concurrency safety (parallel tool calls / serverless invocations)', ()
   });
 
   afterEach(async () => {
+    redis?.restore();
     setStoreForTesting(null);
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
@@ -240,7 +261,24 @@ describe('Concurrency safety (parallel tool calls / serverless invocations)', ()
     });
   });
 
-  describe('LocalFileStore', () => {
+});
+
+describe('LocalFileStore under concurrency', () => {
+  let tmpDir: string;
+  let storeFile: string;
+  let store: LocalFileStore;
+
+  beforeEach(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'x3-concurrency-'));
+    storeFile = path.join(tmpDir, 'store.json');
+    store = new LocalFileStore(storeFile);
+  });
+
+  afterEach(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  describe('read-modify-write', () => {
     it('keeps every write when read-modify-write calls run concurrently', async () => {
       await store.upsertWorkouts(
         [{ id: 'existing', createdAt: '', updatedAt: '', date: '', workoutConfigId: '', activeDurationSec: 0, totalDurationSec: 0, note: '', exerciseIds: [] }],

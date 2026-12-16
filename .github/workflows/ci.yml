@@ -25,6 +25,9 @@ jobs:
           node-version: 22
           cache: npm
 
+      # The Upstash store tests run against a real redis-server, and fail in CI without one.
+      - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends redis-server
+
       - run: npm ci
       - run: npm run typecheck
       - run: npm test

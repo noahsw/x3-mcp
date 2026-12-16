@@ -101,11 +101,11 @@ async function x3Fetch<T>(
       signal: AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs))), // must be a whole number of ms
     });
 
-  let token = await getValidX3AccessToken();
+  let token = await getValidX3AccessToken({ fetchImpl });
   let res = await send(token);
   if (res.status === 401) {
     // Only refresh if nobody else has replaced the rejected token in the meantime.
-    token = await getValidX3AccessToken({ rejectedToken: token });
+    token = await getValidX3AccessToken({ rejectedToken: token, fetchImpl });
     res = await send(token);
   }
   if (!res.ok) {
