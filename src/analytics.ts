@@ -547,7 +547,7 @@ export function computeTrimmedHandicap<T extends { effectiveForce: number }>(
 export const HANDICAP_WINDOW_SETS = 6;
 export const HANDICAP_KEEP_SETS = 3;
 export const HANDICAP_SPIKE_THRESHOLD = 1.15;
-/** Minimum prior sets before a per-set vsTypicalSet comparison is reported. */
+/** Minimum prior sets before a per-set vsTypicalSetPct comparison is reported. */
 export const MIN_TYPICAL_SET_BASIS = 3;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -580,19 +580,38 @@ function typicalEffectiveForceBefore(
   return median(pool.map((p) => p.effectiveForce), 1);
 }
 
-function vsTypical(effectiveForce: number, typicalEffectiveForce: number | null): number | null {
+/** Rounds to 1 decimal and turns -0 into 0, so a dead-even day never prints as "-0%". */
+function signedPct(n: number): number {
+  return round(n, 1) || 0;
+}
+
+/**
+ * Signed percent delta of one set vs. its typical set: +17.5 = 17.5% above typical,
+ * -20 = 20% below, 0 = a normal day. Null without a typical set to compare with.
+ */
+function vsTypicalPct(effectiveForce: number, typicalEffectiveForce: number | null): number | null {
   return typicalEffectiveForce !== null && typicalEffectiveForce > 0
-    ? round((effectiveForce / typicalEffectiveForce) * 100, 1)
+    ? signedPct((effectiveForce / typicalEffectiveForce - 1) * 100)
     : null;
 }
 
+/**
+ * Signed percent companion to a base-100 index (113.2 -> 13.2, 89.8 -> -10.2) for text
+ * summaries. The base-100 index itself stays the value to chart.
+ */
+export function rollingDeltaPct(index: number): number;
+export function rollingDeltaPct(index: number | null): number | null;
+export function rollingDeltaPct(index: number | null): number | null {
+  return index === null ? null : signedPct(index - 100);
+}
+
 export interface TypicalSetComparison {
-  vsTypicalSet: number | null;
+  vsTypicalSetPct: number | null;
   typicalEffectiveForce: number | null;
 }
 
 /**
- * vsTypicalSet for specific sets (by exercise id), computed exactly as get_strength_index does
+ * vsTypicalSetPct for specific sets (by exercise id), computed exactly as get_strength_index does
  * with its defaults: each lift's full history, inaccurate and 0-rep sets excluded, no band
  * filter, 90-day lookback. Only the requested sets are scored, so this stays cheap enough to
  * attach to every set in list_workouts. Ids that aren't scorable (inaccurate, 0 reps) are absent.
@@ -619,21 +638,22 @@ export function computeTypicalSetComparisons(
     for (const set of history) {
       if (!wanted.has(set.id)) continue;
       const typicalEffectiveForce = typicalEffectiveForceBefore(history, set.ts, baselineWindowDays);
-      out.set(set.id, { vsTypicalSet: vsTypical(set.effectiveForce, typicalEffectiveForce), typicalEffectiveForce });
+      out.set(set.id, { vsTypicalSetPct: vsTypicalPct(set.effectiveForce, typicalEffectiveForce), typicalEffectiveForce });
     }
   }
   return out;
 }
 
 /**
- * One number for a whole workout: the median vsTypicalSet across its scored lifts. Day-level
- * factors (sleep, recovery, illness) move every lift together, while one lift's reading is
- * mostly its own day-to-day noise, so the median is a far steadier "was this a good day?"
- * signal than any single lift. Null when fewer than 2 lifts have a comparison.
+ * One number for a whole workout: the median vsTypicalSetPct across its scored lifts (signed
+ * percent, 0 = a normal day). Day-level factors (sleep, recovery, illness) move every lift
+ * together, while one lift's reading is mostly its own day-to-day noise, so the median is a far
+ * steadier "was this a good day?" signal than any single lift. Null when fewer than 2 lifts
+ * have a comparison.
  */
-export function workoutVsTypical(values: Array<number | null | undefined>): number | null {
+export function workoutVsTypicalPct(values: Array<number | null | undefined>): number | null {
   const scored = values.filter((v): v is number => typeof v === 'number');
-  return scored.length >= 2 ? median(scored, 1) : null;
+  return scored.length >= 2 ? median(scored, 1) || 0 : null;
 }
 
 export interface SlidingHandicapResult<T extends { effectiveForce: number }> {
@@ -711,6 +731,7 @@ interface ExerciseContinuousSummary {
   bestEffectiveForce: number;
   bestEffectiveForceDate: string;
   rollingStrengthIndex: number; // 100 = current best-3-of-6 equals the sliding best-3-of-6 baseline average
+  rollingDeltaPct: number; // rollingStrengthIndex - 100, as a signed percent for text summaries
   handicapBreakdown: {
     kept: HandicapSetRef[];
     droppedHigh: HandicapSetRef[];
@@ -822,14 +843,15 @@ function evaluateContinuousExercise(
         const pool = usable.filter((p) => p.ts <= item.ts);
         const rollingStrengthIndex = pool.length > 0 ? computeIndexAsOf(pool).rollingStrengthIndex : null;
         const typicalEffectiveForce = typicalEffectiveForceBefore(usable, item.ts, options.baselineWindowDays);
-        const vsTypicalSet = vsTypical(item.effectiveForce, typicalEffectiveForce);
+        const vsTypicalSetPct = vsTypicalPct(item.effectiveForce, typicalEffectiveForce);
         return {
           date: item.ex.date,
           workoutId: item.ex.workoutId,
           band: item.ex.bandLabel,
-          vsTypicalSet,
+          vsTypicalSetPct,
           typicalEffectiveForce,
           rollingStrengthIndex,
+          rollingDeltaPct: rollingDeltaPct(rollingStrengthIndex),
           effectiveForce: item.effectiveForce,
           workingForce: item.workingForce,
           top5AvgPeakForce: item.ex.top5AvgPeakForce ?? item.ex.peakForce,
@@ -920,6 +942,7 @@ function evaluateContinuousExercise(
     bestEffectiveForce: bestItem.effectiveForce,
     bestEffectiveForceDate: bestItem.ex.date,
     rollingStrengthIndex,
+    rollingDeltaPct: rollingDeltaPct(rollingStrengthIndex),
     handicapBreakdown: {
       kept: keptSets.map(toRef),
       droppedHigh: currentHandicap.droppedHigh.map(toRef),
@@ -1048,8 +1071,12 @@ export function buildStrengthIndex(
         'Cross-band force-capacity score: workingForce * (effectiveReps ^ 0.30), where workingForce = 0.40 * top5AvgPeakForce + 0.60 * fullRepAvgMeanForce and effectiveReps = fullReps + 0.35 * min(partialReps, 6). Smooth across band upgrades while giving capped credit for true X3 failure partials.',
       asymmetricTrimmedHandicap:
         'Golf-handicap + Olympic-trim estimator over the last 6 sets: drops #1 if >15% above #2 (unconfirmed spike), drops the bottom half (off-days), and averages the top 3. Baseline uses max(baselineWindowDays, at least 6 prior sets up to 2x window) and averages the same best-3-of-6 trimmed handicap over every run of 6 consecutive baseline sets, so unchanged strength centers on 100. Per-set rollingStrengthIndex in sets[] is the index as it stood right after that set.',
-      vsTypicalSet:
-        'Per set in sets[]: this set\'s effectiveForce / typicalEffectiveForce * 100, where typicalEffectiveForce is the median effectiveForce of the sets before it in the same baseline lookback. ~100 = a normal day, >100 = better than usual, <100 = an off day. Unlike rollingStrengthIndex (a trend that ignores single off days by design), this judges one workout. Null with fewer than 3 prior sets.',
+      vsTypicalSetPct:
+        'Per set in sets[]: signed percent delta of this set vs. its typical set, (effectiveForce / typicalEffectiveForce - 1) * 100, where typicalEffectiveForce is the median effectiveForce of the sets before it in the same baseline lookback. 0 = a normal day, +17.5 = 17.5% above typical, -20.0 = 20% below typical. Unlike rollingStrengthIndex (a trend that ignores single off days by design), this judges one workout. Null with fewer than 3 prior sets. list_workouts and get_workout_details report the same per-set value plus workoutVsTypicalPct (the median across a workout\'s lifts).',
+      rollingDeltaPct:
+        'rollingStrengthIndex - 100 as a signed percent (113.2 -> +13.2, 89.8 -> -10.2), on continuous and on each set in sets[].',
+      display:
+        'In text recaps, show signed percentages: "+17.5% vs. typical" from vsTypicalSetPct / workoutVsTypicalPct, "+13.2% vs. baseline" from rollingDeltaPct. When charting progress over time, plot the base-100 rollingStrengthIndex (or raw effectiveForce), not the percent deltas.',
       bandReadiness:
         'ready_to_step_up when >=2 of last 3 sets on the current band hit >=28 full reps; heavy_build when recent same-band avg fullReps <15; in_range otherwise.',
       noteHandling:
@@ -1197,6 +1224,7 @@ export function buildMuscleStrength(
         muscle: def.muscle,
         category: def.category,
         score: null,
+        rollingDeltaPct: null,
         contributors: [],
       };
     }
@@ -1211,10 +1239,12 @@ export function buildMuscleStrength(
       muscle: def.muscle,
       category: def.category,
       score: weightedScore,
+      rollingDeltaPct: rollingDeltaPct(weightedScore),
       contributors: active.map((a) => ({
         exercise: a.exercise.exerciseName,
         weight: round(a.weight / totalWeight, 2),
         rollingStrengthIndex: a.exercise.rollingStrengthIndex,
+        rollingDeltaPct: a.exercise.rollingDeltaPct,
         currentEffectiveForce: a.exercise.currentEffectiveForce,
         baselineEffectiveForce: a.exercise.baselineEffectiveForce,
         latestBand: a.exercise.latestBand,
@@ -1229,10 +1259,13 @@ export function buildMuscleStrength(
     Legs: avgNums(muscles.filter((m) => m.category === 'Legs').map((m) => m.score), 1),
   };
 
-  const overallStrengthScore = avgNums(
+  const overallScore = avgNums(
     [categoryScores.Push, categoryScores.Pull, categoryScores.Legs],
     1
   );
+
+  /** A base-100 rollup score with its signed percent companion, side by side. */
+  const scored = (score: number | null) => ({ score, rollingDeltaPct: rollingDeltaPct(score) });
 
   // Split Squat L vs R symmetry
   const splitL = findExerciseForPattern('split squat l');
@@ -1258,8 +1291,12 @@ export function buildMuscleStrength(
       : null;
 
   return {
-    overallStrengthScore,
-    categories: categoryScores,
+    overall: scored(overallScore),
+    categories: {
+      Push: scored(categoryScores.Push),
+      Pull: scored(categoryScores.Pull),
+      Legs: scored(categoryScores.Legs),
+    },
     baselineWindowDays,
     excludeNotedSets,
     excludedExercises: ['Front Squat'],
@@ -1284,7 +1321,11 @@ export function buildMuscleStrength(
       bandReadiness:
         'Per-exercise step-up status: ready_to_step_up (>=2 of last 3 same-band sets >=28 full reps), in_range (15-27), or heavy_build (<15).',
       rollup:
-        'Exercise scores map into 8 muscle groups (Front Squat excluded) -> averaged into Push, Pull, and Legs -> averaged into Overall X3 Strength Score.',
+        'Exercise scores map into 8 muscle groups (Front Squat excluded) -> averaged into Push, Pull, and Legs -> averaged into Overall X3 Strength Score (overall.score).',
+      rollingDeltaPct:
+        'Signed percent companion to each base-100 score: index - 100 (113.2 -> +13.2, 89.8 -> -10.2). Every rollup carries it next to its base-100 value: overall and each of categories.Push/Pull/Legs are { score, rollingDeltaPct }; each muscle has score + rollingDeltaPct; each contributor and exercise has rollingStrengthIndex + rollingDeltaPct.',
+      display:
+        'In text recaps, show signed percentages such as "+13.2% vs. baseline" from the rollingDeltaPct fields. When charting progress over time, plot the base-100 scores / rollingStrengthIndex (or effectiveForce from get_strength_index), not the percent deltas.',
     },
   };
 }

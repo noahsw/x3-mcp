@@ -406,10 +406,11 @@ describe('Continuous Cross-Band Strength Index & Muscle Strength Rollup', () => 
     assert.deepEqual(ms.excludedExercises, ['Front Squat']);
     assert.equal(ms.exercises.some((e) => e.exerciseName === 'Front Squat'), false);
     assert.equal(ms.muscles.length, 8);
-    assert.ok((ms.categories.Push ?? 0) > 105);
-    assert.ok((ms.categories.Pull ?? 0) > 105);
-    assert.ok((ms.categories.Legs ?? 0) > 103);
-    assert.ok((ms.overallStrengthScore ?? 0) > 105);
+    assert.ok((ms.categories.Push.score ?? 0) > 105);
+    assert.ok((ms.categories.Pull.score ?? 0) > 105);
+    assert.ok((ms.categories.Legs.score ?? 0) > 103);
+    assert.ok((ms.overall.score ?? 0) > 105);
+    assert.ok((ms.overall.rollingDeltaPct ?? 0) > 5);
     assert.ok(ms.symmetry);
     assert.equal(ms.symmetry.strongerSide, 'Left');
     assert.ok(ms.symmetry.leftVsRightDiffPct > 0);

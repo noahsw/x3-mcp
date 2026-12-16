@@ -9,7 +9,7 @@ import {
   comparePeriods,
   computeEffectiveForce,
   computeTypicalSetComparisons,
-  workoutVsTypical,
+  workoutVsTypicalPct,
   filterByDateRange,
   loadDataset,
   normalizeQuery,
@@ -90,7 +90,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'List X3 Workouts',
       description:
-        'Lists X3 Force workouts with optional date range and workout type filters (e.g. "Push Day", "Pull Day"). Each workout includes duration, heart-rate summary, workout note, total force score, and every exercise performed with band, reps, fullReps, partialReps, effectiveReps, peakForce, cross-band effectiveForce, totalForceScore, and exercise-level note (for catching pain/tweak flags in one call). Each exercise also has vsTypicalSet (that set vs. the median of your prior sets of the lift, ~100 = a normal day, identical to get_strength_index), and each workout has workoutVsTypical: the median vsTypicalSet across its lifts, the steadiest one-number answer to "was this a good or bad day?". A single lift swings a few percent from noise alone, so judge the day by workoutVsTypical rather than by any one lift.',
+        'Lists X3 Force workouts with optional date range and workout type filters (e.g. "Push Day", "Pull Day"). Each workout includes duration, heart-rate summary, workout note, total force score, and every exercise performed with band, reps, fullReps, partialReps, effectiveReps, peakForce, cross-band effectiveForce, totalForceScore, and exercise-level note (for catching pain/tweak flags in one call). Each exercise also has vsTypicalSetPct: the set\'s signed percent delta vs. the median of your prior sets of the lift (0 = a normal day, +17.5 = 17.5% above typical, -20.0 = 20% below; identical to get_strength_index). Each workout has workoutVsTypicalPct: the median vsTypicalSetPct across its lifts, the steadiest one-number answer to "was this a good or bad day?". A single lift swings a few percent from noise alone, so judge the day by workoutVsTypicalPct rather than by any one lift. In text, show these as signed percentages (e.g. "+17.5% vs. typical"); to chart progress over time use get_strength_index\'s base-100 rollingStrengthIndex or effectiveForce.',
       inputSchema: {
         startDate: isoDate()
           .optional()
@@ -150,7 +150,7 @@ export function createX3McpServer(): McpServer {
                 effectiveReps: ef.effectiveReps,
                 peakForce: e.peakForce,
                 effectiveForce: ef.effectiveForce,
-                vsTypicalSet: t?.vsTypicalSet ?? null,
+                vsTypicalSetPct: t?.vsTypicalSetPct ?? null,
                 typicalEffectiveForce: t?.typicalEffectiveForce ?? null,
                 totalForceScore: e.totalForceScore,
                 durationSec: e.durationSec,
@@ -169,7 +169,7 @@ export function createX3McpServer(): McpServer {
             workoutMaxPeakForce: w.workoutMaxPeakForce,
             heartRate: w.heartRate,
             note: w.note || undefined,
-            workoutVsTypical: workoutVsTypical(exercises.map((e) => e.vsTypicalSet)),
+            workoutVsTypicalPct: workoutVsTypicalPct(exercises.map((e) => e.vsTypicalSetPct)),
             exercises,
           };
         });
@@ -188,7 +188,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'Get Workout Details',
       description:
-        'Returns full details for a single X3 Force workout by workoutId, including rep-by-rep peak force, force score, and rep duration for every exercise set so you can analyze fatigue drop-off and pacing. Also includes per-exercise vsTypicalSet and the workout-level workoutVsTypical (see list_workouts).',
+        'Returns full details for a single X3 Force workout by workoutId, including rep-by-rep peak force, force score, and rep duration for every exercise set so you can analyze fatigue drop-off and pacing. Also includes per-exercise vsTypicalSetPct and the workout-level workoutVsTypicalPct, signed percent deltas vs. typical where 0 = a normal day (see list_workouts).',
       inputSchema: {
         workoutId: z.string().min(1).describe('Workout UUID returned by list_workouts'),
       },
@@ -205,13 +205,13 @@ export function createX3McpServer(): McpServer {
         const typical = computeTypicalSetComparisons(dataset, workout.exercises.map((e) => e.id));
         const exercises = workout.exercises.map((e) => ({
           ...e,
-          vsTypicalSet: typical.get(e.id)?.vsTypicalSet ?? null,
+          vsTypicalSetPct: typical.get(e.id)?.vsTypicalSetPct ?? null,
           typicalEffectiveForce: typical.get(e.id)?.typicalEffectiveForce ?? null,
           reps: repsById[e.id] ?? [],
         }));
         return {
           ...workout,
-          workoutVsTypical: workoutVsTypical(exercises.map((e) => e.vsTypicalSet)),
+          workoutVsTypicalPct: workoutVsTypicalPct(exercises.map((e) => e.vsTypicalSetPct)),
           exercises,
         };
       })
@@ -267,7 +267,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'Get Asymmetric Trimmed Strength Handicap',
       description:
-        'Computes a continuous, cross-band X3 Strength Handicap (effectiveForce in lbs-equivalent + rolling baseline index) using an Asymmetric Trimmed Handicap over the last 6 sets (drops #1 if >15% above #2 as an unconfirmed spike/glitch, drops the bottom half of off-days, averages the top 3; the baseline averages that same best-3-of-6 over every 6-set run in the rolling window, so unchanged strength = 100). Stays continuous across band upgrades and Original -> ParaForce switches, and returns handicapBreakdown (kept, droppedHigh, droppedLow). For a single exercise, each set in sets[] also has vsTypicalSet (that set vs. the median of prior sets, 100 = a normal day) to judge whether one workout was an off day, separately from the rollingStrengthIndex trend. Leave excludeNotedSets=false (default) so workout-level notes about one lift never discard healthy lifts from the same session.',
+        'Computes a continuous, cross-band X3 Strength Handicap (effectiveForce in lbs-equivalent + rolling baseline index) using an Asymmetric Trimmed Handicap over the last 6 sets (drops #1 if >15% above #2 as an unconfirmed spike/glitch, drops the bottom half of off-days, averages the top 3; the baseline averages that same best-3-of-6 over every 6-set run in the rolling window, so unchanged strength = 100). Stays continuous across band upgrades and Original -> ParaForce switches, and returns handicapBreakdown (kept, droppedHigh, droppedLow). rollingDeltaPct (on continuous and on each set) is rollingStrengthIndex - 100 as a signed percent (113.2 -> +13.2). For a single exercise, each set in sets[] also has vsTypicalSetPct (the set\'s signed percent delta vs. the median of prior sets; 0 = a normal day, -20.0 = 20% below typical) to judge whether one workout was an off day, separately from the rollingStrengthIndex trend. In text recaps show signed percentages (e.g. "+17.5% vs. typical", "+13.2% vs. baseline"); when charting progress over time plot the base-100 rollingStrengthIndex or effectiveForce. Leave excludeNotedSets=false (default) so workout-level notes about one lift never discard healthy lifts from the same session.',
       inputSchema: {
         exercise: z
           .string()
@@ -335,7 +335,7 @@ export function createX3McpServer(): McpServer {
     {
       title: 'Get Fitbod-Style Muscle & Overall Strength Handicap',
       description:
-        'Rolls continuous Asymmetric Trimmed Strength Handicap scores (best 3 of last 6 sets after dropping unconfirmed >15% high spikes, vs. symmetric rolling 90d/180d baseline) into 8 muscle groups (Chest, Triceps, Shoulders, Back, Biceps, Quads, Posterior Chain, Calves — excluding Front Squat), Push / Pull / Legs category scores, an Overall X3 Strength Score, and Split Squat L vs. R symmetry. Defaults to excludeNotedSets=false so the trimmed handicap handles off-days automatically without discarding healthy lifts from workouts that have a single-lift injury note.',
+        'Rolls continuous Asymmetric Trimmed Strength Handicap scores (best 3 of last 6 sets after dropping unconfirmed >15% high spikes, vs. symmetric rolling 90d/180d baseline) into 8 muscle groups (Chest, Triceps, Shoulders, Back, Biceps, Quads, Posterior Chain, Calves — excluding Front Squat), Push / Pull / Legs category scores, an Overall X3 Strength Score, and Split Squat L vs. R symmetry. Scores are base-100 (100 = baseline; chart these); each also has a signed percent companion (rollingDeltaPct, beside every score: overall and categories.Push/Pull/Legs are { score, rollingDeltaPct }, and each muscle, contributor and exercise has rollingDeltaPct; 113.2 -> +13.2) to quote in text recaps as e.g. "+13.2% vs. baseline". Defaults to excludeNotedSets=false so the trimmed handicap handles off-days automatically without discarding healthy lifts from workouts that have a single-lift injury note.',
       inputSchema: {
         baselineWindowDays: z
           .number()
