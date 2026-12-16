@@ -333,4 +333,34 @@ describe('Non-destructive X3 cloud sync safety guards', () => {
     assert.match(seen[0], /^X3F\/252 /, 'default');
     assert.equal(seen[seen.length - 1], 'X3F/300 CFNetwork/9999 Darwin/30.0.0');
   });
+  it('answers from the cache with a warning when X3 is down', async () => {
+    const status = await ensureFreshData({
+      fetchImpl: async () => new Response('Service Unavailable', { status: 503 }),
+    });
+    assert.equal(status.synced, false);
+    assert.equal(status.complete, false);
+    assert.match(String(status.error), /HTTP 503/);
+    assert.equal(Object.keys(await store.getWorkouts()).length, 5);
+  });
+
+  it('refuses hashes or change pages in a shape it does not recognise, keeping cache and cursors', async () => {
+    const before = await store.getSyncMeta();
+    const hashes = { exerciseConfig: 'hash_ec_11111111', workoutConfig: 'hash_wc_11111111', workout: 'hash_wo_22222222', exercise: 'hash_ex_11111111' };
+    const cases: Array<[string, (url: string) => Promise<Response>, RegExp]> = [
+      ['hashes without workout', async () => jsonResponse({ ...hashes, workout: '' }), /missing workout\/exercise hashes/],
+      ['hashes as a list', async () => jsonResponse([hashes]), /missing workout\/exercise hashes/],
+      ['hashes as null', async () => jsonResponse(null), /invalid hashes payload/],
+      [
+        'changes page without a changes list',
+        async (url) => jsonResponse(url.endsWith('/get-hashes-v2') ? hashes : { remaining: 0, items: [] }),
+        /malformed changes page/,
+      ],
+    ];
+    for (const [name, fetchImpl, error] of cases) {
+      await assert.rejects(() => syncWithX3({ fetchImpl }), error, name);
+      assert.equal(Object.keys(await store.getWorkouts()).length, 5, name);
+      assert.deepEqual((await store.getSyncMeta()).cursors, before.cursors, name);
+      assert.equal((await store.getSyncMeta()).hashes.workout, 'hash_wo_11111111', name);
+    }
+  });
 });

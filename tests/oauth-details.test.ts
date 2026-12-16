@@ -218,4 +218,102 @@ describe('OAuth protocol details', () => {
       [32, 32],
     ]);
   });
+
+  describe('token endpoint refusals', () => {
+    const REDIRECT = 'https://client.example.test/cb';
+
+    /** A fresh, unredeemed code for a newly registered client. */
+    async function freshCode() {
+      const { res, client_id, verifier } = await authorize([REDIRECT], REDIRECT);
+      return { code: new URL(res!.headers.get('location')!).searchParams.get('code')!, client_id, verifier };
+    }
+
+    it('rejects a code presented by another client or for another redirect_uri, and burns it', async () => {
+      for (const wrong of ['client_id', 'redirect_uri'] as const) {
+        const { code, client_id, verifier } = await freshCode();
+        const right = { grant_type: 'authorization_code', code, client_id, redirect_uri: REDIRECT, code_verifier: verifier };
+        const bad = await token({
+          ...right,
+          [wrong]: wrong === 'client_id' ? 'someone-else' : 'https://client.example.test/other',
+        });
+        assert.equal(bad.status, 400, wrong);
+        assert.equal(bad.body.error, 'invalid_grant', wrong);
+        // A code that was tried by the wrong party is spent, so it can't be retried with the right values.
+        assert.equal((await token(right)).body.error, 'invalid_grant', wrong);
+      }
+    });
+
+    it('rejects a code redemption missing any required field', async () => {
+      const { code, client_id, verifier } = await freshCode();
+      const full = { grant_type: 'authorization_code', code, client_id, redirect_uri: REDIRECT, code_verifier: verifier };
+      for (const field of ['code', 'client_id', 'redirect_uri', 'code_verifier'] as const) {
+        const { [field]: _, ...missing } = full;
+        const res = await token(missing);
+        assert.equal(res.status, 400, field);
+        assert.equal(res.body.error, 'invalid_request', field);
+      }
+      assert.equal((await token(full)).status, 200, 'none of those attempts used up the code');
+    });
+
+    it('rejects refresh tokens that are forged, are access tokens, or are missing', async () => {
+      const { access_token, refresh_token } = await connect();
+      const [h, p] = refresh_token.split('.');
+      for (const bad of ['', 'not-a-token', access_token, `${h}.${p}.${'A'.repeat(43)}`]) {
+        const res = await token({ grant_type: 'refresh_token', refresh_token: bad });
+        assert.equal(res.status, 400, bad.slice(0, 20));
+        assert.equal(res.body.error, 'invalid_grant');
+      }
+    });
+
+    it('rejects unknown grant types', async () => {
+      const res = await token({ grant_type: 'client_credentials' });
+      assert.equal(res.status, 400);
+      assert.equal(res.body.error, 'unsupported_grant_type');
+    });
+
+    it('accepts a JSON body as well as a form', async () => {
+      const { code, client_id, verifier } = await freshCode();
+      const res = await app.request(`${BASE}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...freshIp() },
+        body: JSON.stringify({ grant_type: 'authorization_code', code, client_id, redirect_uri: REDIRECT, code_verifier: verifier }),
+      });
+      assert.equal(res.status, 200);
+      assert.ok(((await res.json()) as TokenBody).access_token);
+    });
+
+    it('refuses to issue a code without PKCE S256 or for an unknown client', async () => {
+      assert.equal((await authorize([REDIRECT], REDIRECT, { code_challenge_method: 'plain' })).page.status, 400);
+      assert.equal((await authorize([REDIRECT], REDIRECT, { client_id: 'not-registered' })).page.status, 400);
+
+      // The consent form re-checks everything it is posted, not just what the GET showed.
+      const { client_id } = (await (await register([REDIRECT])).json()) as { client_id: string };
+      const q = new URLSearchParams({
+        client_id,
+        redirect_uri: REDIRECT,
+        code_challenge: crypto.createHash('sha256').update('verifier').digest('base64url'),
+        code_challenge_method: 'S256',
+      });
+      const page = await app.request(`${BASE}/oauth/authorize?${q}`, { headers: freshIp() });
+      const cookie = page.headers.get('set-cookie')!.split(';')[0];
+      const csrf = (await page.text()).match(/name="csrf_token" value="([^"]+)"/)![1];
+      const post = (changes: Record<string, string>) =>
+        app.request(`${BASE}/oauth/authorize`, {
+          method: 'POST',
+          headers: { cookie, 'Content-Type': 'application/x-www-form-urlencoded', ...freshIp() },
+          body: new URLSearchParams({ ...Object.fromEntries(q), csrf_token: csrf, passphrase: PASSPHRASE, ...changes }).toString(),
+        });
+      const tampered: Array<Record<string, string>> = [
+        { code_challenge_method: 'plain' },
+        { code_challenge: '' },
+        { client_id: 'not-registered' },
+        { redirect_uri: 'https://client.example.test/other' },
+      ];
+      for (const changes of tampered) {
+        const res = await post(changes);
+        assert.equal(res.status, 400, JSON.stringify(changes));
+        assert.equal(res.headers.get('location'), null, JSON.stringify(changes));
+      }
+    });
+  });
 });

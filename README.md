@@ -164,7 +164,7 @@ X3 Force does not publish a public developer API, so you pull your initial Auth0
 
 ```bash
 npm run typecheck        # TypeScript strict check
-npm test                 # 89 unit tests (physics, analytics, baseline centering, workout vs. typical, security, auth hardening, OAuth details, tool inputs, Upstash writes, sync safety, sync latency, concurrency, key rotation)
+npm test                 # 149 tests; the Upstash store ones need redis-server installed (skipped without it, required in CI)
 npm run test:sync        # syncs full workout history into .local-cache (or Upstash if configured)
 npm run test:mcp         # end-to-end OAuth 2.1 + PKCE + MCP smoke test
 npm run dev              # runs local server on http://localhost:3456
