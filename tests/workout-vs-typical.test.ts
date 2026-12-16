@@ -235,10 +235,17 @@ describe('list_workouts / get_workout_details over MCP', () => {
     }
 
     const m = responses.muscle;
-    assert.strictEqual(m.overallRollingDeltaPct, round1(m.overallStrengthScore - 100));
+    assert.deepEqual(Object.keys(m.overall).sort(), ['rollingDeltaPct', 'score']);
+    assert.ok(m.overall.score > 50, 'overall score stays base-100');
+    assert.strictEqual(m.overall.rollingDeltaPct, round1(m.overall.score - 100));
+    assert.ok(!('overallStrengthScore' in m) && !('overallRollingDeltaPct' in m) && !('categoryRollingDeltaPct' in m));
+    // The fixture only has Push lifts, so Pull and Legs exercise the null path.
+    assert.equal(typeof m.categories.Push.score, 'number');
+    assert.equal(m.categories.Pull.score, null);
+    assert.equal(m.categories.Legs.score, null);
     for (const cat of ['Push', 'Pull', 'Legs'] as const) {
-      const score = m.categories[cat];
-      assert.strictEqual(m.categoryRollingDeltaPct[cat], score === null ? null : round1(score - 100));
+      const { score, rollingDeltaPct: delta } = m.categories[cat];
+      assert.strictEqual(delta, score === null ? null : round1(score - 100));
     }
     const chest = m.muscles.find((x: { muscle: string }) => x.muscle === 'Chest');
     assert.ok(chest.score > 50, 'muscle score stays base-100');

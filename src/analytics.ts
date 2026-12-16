@@ -1259,10 +1259,13 @@ export function buildMuscleStrength(
     Legs: avgNums(muscles.filter((m) => m.category === 'Legs').map((m) => m.score), 1),
   };
 
-  const overallStrengthScore = avgNums(
+  const overallScore = avgNums(
     [categoryScores.Push, categoryScores.Pull, categoryScores.Legs],
     1
   );
+
+  /** A base-100 rollup score with its signed percent companion, side by side. */
+  const scored = (score: number | null) => ({ score, rollingDeltaPct: rollingDeltaPct(score) });
 
   // Split Squat L vs R symmetry
   const splitL = findExerciseForPattern('split squat l');
@@ -1288,13 +1291,11 @@ export function buildMuscleStrength(
       : null;
 
   return {
-    overallStrengthScore,
-    overallRollingDeltaPct: rollingDeltaPct(overallStrengthScore),
-    categories: categoryScores,
-    categoryRollingDeltaPct: {
-      Push: rollingDeltaPct(categoryScores.Push),
-      Pull: rollingDeltaPct(categoryScores.Pull),
-      Legs: rollingDeltaPct(categoryScores.Legs),
+    overall: scored(overallScore),
+    categories: {
+      Push: scored(categoryScores.Push),
+      Pull: scored(categoryScores.Pull),
+      Legs: scored(categoryScores.Legs),
     },
     baselineWindowDays,
     excludeNotedSets,
@@ -1320,9 +1321,9 @@ export function buildMuscleStrength(
       bandReadiness:
         'Per-exercise step-up status: ready_to_step_up (>=2 of last 3 same-band sets >=28 full reps), in_range (15-27), or heavy_build (<15).',
       rollup:
-        'Exercise scores map into 8 muscle groups (Front Squat excluded) -> averaged into Push, Pull, and Legs -> averaged into Overall X3 Strength Score.',
+        'Exercise scores map into 8 muscle groups (Front Squat excluded) -> averaged into Push, Pull, and Legs -> averaged into Overall X3 Strength Score (overall.score).',
       rollingDeltaPct:
-        'Signed percent companion to each base-100 score: index - 100 (113.2 -> +13.2, 89.8 -> -10.2). Given as rollingDeltaPct on each muscle, contributor and exercise, categoryRollingDeltaPct for Push/Pull/Legs, and overallRollingDeltaPct.',
+        'Signed percent companion to each base-100 score: index - 100 (113.2 -> +13.2, 89.8 -> -10.2). Every rollup carries it next to its base-100 value: overall and each of categories.Push/Pull/Legs are { score, rollingDeltaPct }; each muscle has score + rollingDeltaPct; each contributor and exercise has rollingStrengthIndex + rollingDeltaPct.',
       display:
         'In text recaps, show signed percentages such as "+13.2% vs. baseline" from the rollingDeltaPct fields. When charting progress over time, plot the base-100 scores / rollingStrengthIndex (or effectiveForce from get_strength_index), not the percent deltas.',
     },
