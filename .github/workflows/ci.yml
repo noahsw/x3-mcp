@@ -22,7 +22,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # The same Node major as production: Vercel takes its runtime from "engines" too.
+          node-version-file: package.json
           cache: npm
 
       # The Upstash store tests run against a real redis-server, and fail in CI without one.
