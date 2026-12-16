@@ -7,7 +7,8 @@ import app from '../server.js';
 import {
   buildStrengthIndex,
   computeTypicalSetComparisons,
-  workoutVsTypical,
+  rollingDeltaPct,
+  workoutVsTypicalPct,
   type Dataset,
 } from '../src/analytics.js';
 import { LocalFileStore, setStoreForTesting } from '../src/store.js';
@@ -85,7 +86,7 @@ function asDataset(exercises: CompactExercise[]): Dataset {
   return { exercises: hydrated, workouts: [], workoutsById: {}, exerciseConfigs: {}, workoutConfigs: {} } as unknown as Dataset;
 }
 
-describe('vsTypicalSet outside get_strength_index', () => {
+describe('vsTypicalSetPct outside get_strength_index', () => {
   it('matches get_strength_index set for set, and skips inaccurate sets', () => {
     const { exercises } = buildHistory({ 12: 0.9 }, { '25:0': 1.08 });
     const ds = asDataset(exercises);
@@ -96,7 +97,7 @@ describe('vsTypicalSet outside get_strength_index', () => {
       const res = buildStrengthIndex(ds, { exercise: lift.name });
       for (const set of res.exercises![0].sets!) {
         const id = exercises.find((e) => e.workoutId === set.workoutId && e.exerciseConfigId === lift.configId)!.id;
-        assert.equal(lookup.get(id)?.vsTypicalSet, set.vsTypicalSet, `${lift.name} ${set.date}`);
+        assert.equal(lookup.get(id)?.vsTypicalSetPct, set.vsTypicalSetPct, `${lift.name} ${set.date}`);
         assert.equal(lookup.get(id)?.typicalEffectiveForce, set.typicalEffectiveForce);
         compared += 1;
       }
@@ -105,11 +106,21 @@ describe('vsTypicalSet outside get_strength_index', () => {
     assert.equal(lookup.has('w20-e2'), false);
   });
 
-  it('workoutVsTypical is the median across lifts and needs at least 2 of them', () => {
-    assert.equal(workoutVsTypical([98, 104, 101]), 101);
-    assert.equal(workoutVsTypical([108, 99, null, 100, 97]), 99.5);
-    assert.equal(workoutVsTypical([103, null]), null);
-    assert.equal(workoutVsTypical([]), null);
+  it('workoutVsTypicalPct is the median across lifts and needs at least 2 of them', () => {
+    assert.strictEqual(workoutVsTypicalPct([-2, 4, 1]), 1);
+    assert.strictEqual(workoutVsTypicalPct([8, -1, null, 0, -3]), -0.5);
+    assert.strictEqual(workoutVsTypicalPct([17.5, -20, 17.5]), 17.5);
+    assert.strictEqual(workoutVsTypicalPct([-20, -12.2, null]), -16.1);
+    assert.strictEqual(workoutVsTypicalPct([-1, 1]), 0);
+    assert.strictEqual(workoutVsTypicalPct([3, null]), null);
+    assert.strictEqual(workoutVsTypicalPct([]), null);
+  });
+
+  it('rollingDeltaPct is the base-100 index minus 100, rounded to 1 decimal', () => {
+    assert.strictEqual(rollingDeltaPct(113.2), 13.2);
+    assert.strictEqual(rollingDeltaPct(89.8), -10.2);
+    assert.strictEqual(rollingDeltaPct(100), 0);
+    assert.strictEqual(rollingDeltaPct(null), null);
   });
 });
 
@@ -167,8 +178,8 @@ describe('list_workouts / get_workout_details over MCP', () => {
 
   type Listed = {
     id: string;
-    workoutVsTypical: number | null;
-    exercises: Array<{ name: string; vsTypicalSet: number | null; typicalEffectiveForce: number | null }>;
+    workoutVsTypicalPct: number | null;
+    exercises: Array<{ name: string; vsTypicalSetPct: number | null; typicalEffectiveForce: number | null }>;
   };
 
   it('answers "how was my last workout?" in one list_workouts call', async () => {
@@ -180,31 +191,67 @@ describe('list_workouts / get_workout_details over MCP', () => {
     );
 
     // One standout lift doesn't make it a standout day
-    assert.ok(latest.exercises[0].vsTypicalSet! > 107, `chest ${latest.exercises[0].vsTypicalSet}`);
-    assert.ok(Math.abs(latest.workoutVsTypical! - 100) < 3, `day ${latest.workoutVsTypical}`);
+    assert.ok(latest.exercises[0].vsTypicalSetPct! > 7, `chest ${latest.exercises[0].vsTypicalSetPct}`);
+    assert.ok(Math.abs(latest.workoutVsTypicalPct!) < 3, `day ${latest.workoutVsTypicalPct}`);
 
     // A whole bad day shows up at the workout level
-    assert.ok(badDay.workoutVsTypical! < 88, `day ${badDay.workoutVsTypical}`);
-    assert.ok(badDay.exercises.every((e) => e.vsTypicalSet! < 90));
+    assert.ok(badDay.workoutVsTypicalPct! < -12, `day ${badDay.workoutVsTypicalPct}`);
+    assert.ok(badDay.exercises.every((e) => e.vsTypicalSetPct! < -10));
 
-    assert.ok(Math.abs(normal.workoutVsTypical! - 100) < 3);
+    assert.ok(Math.abs(normal.workoutVsTypicalPct!) < 3);
     assert.ok(latest.exercises.every((e) => typeof e.typicalEffectiveForce === 'number'));
   });
 
   it('get_workout_details carries the same numbers', async () => {
     const { workouts } = (await callTool('list_workouts', { limit: 1 })) as { workouts: Listed[] };
     const details = (await callTool('get_workout_details', { workoutId: 'w29' })) as Listed;
-    assert.equal(details.workoutVsTypical, workouts[0].workoutVsTypical);
+    assert.equal(details.workoutVsTypicalPct, workouts[0].workoutVsTypicalPct);
     assert.deepEqual(
-      details.exercises.map((e) => e.vsTypicalSet),
-      workouts[0].exercises.map((e) => e.vsTypicalSet)
+      details.exercises.map((e) => e.vsTypicalSetPct),
+      workouts[0].exercises.map((e) => e.vsTypicalSetPct)
     );
+  });
+
+  it('no tool returns the old base-100 vsTypicalSet / workoutVsTypical keys', async () => {
+    const stale = /"(vsTypicalSet|workoutVsTypical)"/;
+    const responses = {
+      list_workouts: await callTool('list_workouts', { limit: 5 }),
+      get_workout_details: await callTool('get_workout_details', { workoutId: 'w29' }),
+      strength_all: await callTool('get_strength_index', { exercise: 'all' }),
+      strength_one: await callTool('get_strength_index', { exercise: 'Chest Press' }),
+      muscle: await callTool('get_muscle_strength', {}),
+    };
+    for (const [name, body] of Object.entries(responses)) {
+      assert.ok(!stale.test(JSON.stringify(body)), `${name} still has a base-100 vs-typical key`);
+    }
+
+    const round1 = (n: number) => Math.round(n * 10) / 10 || 0;
+    const one = responses.strength_one.exercises[0];
+    assert.ok(one.sets.some((s: { vsTypicalSetPct: number | null }) => typeof s.vsTypicalSetPct === 'number'));
+    assert.strictEqual(one.continuous.rollingDeltaPct, round1(one.continuous.rollingStrengthIndex - 100));
+    assert.ok('vsTypicalSetPct' in responses.strength_one.methodology);
+    for (const ex of responses.strength_all.exercises) {
+      assert.strictEqual(ex.continuous.rollingDeltaPct, round1(ex.continuous.rollingStrengthIndex - 100));
+    }
+
+    const m = responses.muscle;
+    assert.strictEqual(m.overallRollingDeltaPct, round1(m.overallStrengthScore - 100));
+    for (const cat of ['Push', 'Pull', 'Legs'] as const) {
+      const score = m.categories[cat];
+      assert.strictEqual(m.categoryRollingDeltaPct[cat], score === null ? null : round1(score - 100));
+    }
+    const chest = m.muscles.find((x: { muscle: string }) => x.muscle === 'Chest');
+    assert.ok(chest.score > 50, 'muscle score stays base-100');
+    assert.strictEqual(chest.rollingDeltaPct, round1(chest.score - 100));
+    assert.strictEqual(chest.contributors[0].rollingDeltaPct, round1(chest.contributors[0].rollingStrengthIndex - 100));
+    assert.ok(m.exercises.every((e: { rollingDeltaPct: number; rollingStrengthIndex: number }) =>
+      e.rollingDeltaPct === round1(e.rollingStrengthIndex - 100)));
   });
 
   it('is null for the first workouts, before there is a typical set to compare with', async () => {
     const { workouts } = (await callTool('list_workouts', { limit: 4, order: 'asc' })) as { workouts: Listed[] };
     assert.deepEqual(
-      workouts.map((w) => w.workoutVsTypical === null),
+      workouts.map((w) => w.workoutVsTypicalPct === null),
       [true, true, true, false]
     );
   });

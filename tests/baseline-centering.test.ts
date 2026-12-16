@@ -102,13 +102,13 @@ describe('Rolling baseline centering (symmetric best-3-of-6)', () => {
   });
 });
 
-describe('Per-set vsTypicalSet (this set vs. the median of prior sets)', () => {
-  it('centers on 100 for unchanged strength', () => {
+describe('Per-set vsTypicalSetPct (this set vs. the median of prior sets, signed percent)', () => {
+  it('centers on 0 for unchanged strength', () => {
     const vals = Array.from({ length: 100 }, (_, i) => indexFor(simulate(i * 7919 + 1, 0.12)).sets!)
       .flat()
-      .map((s) => s.vsTypicalSet)
+      .map((s) => s.vsTypicalSetPct)
       .filter((v): v is number => v !== null);
-    assert.ok(Math.abs(mean(vals) - 100) < 0.5, `mean vsTypicalSet ${mean(vals).toFixed(2)} should be ~100`);
+    assert.ok(Math.abs(mean(vals)) < 0.5, `mean vsTypicalSetPct ${mean(vals).toFixed(2)} should be ~0`);
   });
 
   it('reads an off day accurately without dragging down the next set\'s reference', () => {
@@ -117,29 +117,65 @@ describe('Per-set vsTypicalSet (this set vs. the median of prior sets)', () => {
     const normal = sets[39];
     const offDay = sets[40];
     const next = sets[41];
-    assert.equal(normal.vsTypicalSet, 100);
-    assert.equal(offDay.vsTypicalSet, 90);
+    assert.strictEqual(normal.vsTypicalSetPct, 0, 'a normal day is exactly 0, never -0');
+    assert.strictEqual(offDay.vsTypicalSetPct, -10);
     assert.equal(offDay.typicalEffectiveForce, normal.effectiveForce);
     assert.equal(next.typicalEffectiveForce, normal.effectiveForce, 'median ignores the single off day');
-    assert.equal(next.vsTypicalSet, 100);
+    assert.strictEqual(next.vsTypicalSetPct, 0);
     // The trend index ignores the off day by design (it is trimmed from best 3 of 6).
     assert.equal(offDay.rollingStrengthIndex, 100);
+    assert.strictEqual(offDay.rollingDeltaPct, 0);
   });
 
   it('excludes the set itself from its own reference', () => {
     // Sets #2 and #3 are both 30%-down days. For #3 the prior sets are [n, n, 0.7n] -> median n,
-    // so it reads 70. If #3 counted toward its own reference the median would be 0.85n (~82).
+    // so it reads -30%. If #3 counted toward its own reference the median would be 0.85n (~-18%).
     const sets = indexFor(simulate(1, 0, 0, { 2: 0.7, 3: 0.7 })).sets!;
     assert.equal(sets[3].typicalEffectiveForce, sets[0].effectiveForce);
-    assert.equal(sets[3].vsTypicalSet, 70);
+    assert.strictEqual(sets[3].vsTypicalSetPct, -30);
   });
 
   it('is null until there are at least 3 prior sets', () => {
     const sets = indexFor(simulate(1, 0.12)).sets!;
     assert.deepEqual(
-      sets.slice(0, 4).map((s) => s.vsTypicalSet === null),
+      sets.slice(0, 4).map((s) => s.vsTypicalSetPct === null),
       [true, true, true, false]
     );
     assert.equal(sets[0].typicalEffectiveForce, null);
+  });
+
+  it('reads a strong day as a positive percent', () => {
+    const sets = indexFor(simulate(1, 0, 0, { 40: 1.175 })).sets!;
+    assert.strictEqual(sets[40].vsTypicalSetPct, 17.5);
+    assert.ok(!('vsTypicalSet' in sets[40]), 'old base-100 key is gone');
+  });
+
+  it('is the signed form of effectiveForce / typicalEffectiveForce for every set', () => {
+    const sets = indexFor(simulate(7, 0.12)).sets!;
+    for (const s of sets) {
+      if (s.typicalEffectiveForce === null) continue;
+      const expected = Math.round((s.effectiveForce / s.typicalEffectiveForce - 1) * 1000) / 10;
+      assert.ok(Math.abs(s.vsTypicalSetPct! - expected) < 1e-9, `${s.date}: ${s.vsTypicalSetPct} vs ${expected}`);
+    }
+  });
+});
+
+describe('rollingDeltaPct alongside base-100 rollingStrengthIndex', () => {
+  it('is rollingStrengthIndex - 100 on every set and on the summary, which stays base-100', () => {
+    const ex = indexFor(simulate(3, 0.12, 0.1 / 39));
+    const round1 = (n: number) => Math.round(n * 10) / 10 || 0;
+    assert.ok(ex.continuous.rollingStrengthIndex > 50, 'summary index is base-100, not a delta');
+    assert.strictEqual(ex.continuous.rollingDeltaPct, round1(ex.continuous.rollingStrengthIndex - 100));
+    let checked = 0;
+    for (const s of ex.sets!) {
+      if (s.rollingStrengthIndex === null) {
+        assert.equal(s.rollingDeltaPct, null);
+        continue;
+      }
+      assert.ok(s.rollingStrengthIndex > 50, `set index ${s.rollingStrengthIndex} is base-100`);
+      assert.strictEqual(s.rollingDeltaPct, round1(s.rollingStrengthIndex - 100));
+      checked += 1;
+    }
+    assert.ok(checked > 30);
   });
 });
