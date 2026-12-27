@@ -54,7 +54,7 @@ describe('Security, OAuth 2.1, Rate Limiting & Encrypted Token Store', () => {
     assert.deepEqual(await health.json(), { status: 'ok' });
     assert.equal(health.headers.get('x-frame-options'), 'DENY');
     assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
-    assert.equal(health.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(health.headers.get('referrer-policy'), 'same-origin');
 
     const mcpOpts = await app.request(`${BASE}/mcp`, {
       method: 'OPTIONS',
@@ -77,16 +77,18 @@ describe('Security, OAuth 2.1, Rate Limiting & Encrypted Token Store', () => {
     });
     assert.equal(badDcr.status, 400);
 
-    // >5 redirect_uris rejected
+    // >20 redirect_uris rejected
     const tooManyDcr = await app.request(`${BASE}/oauth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         client_name: 'Spam',
-        redirect_uris: Array.from({ length: 6 }, (_, i) => `https://a${i}.example/cb`),
+        redirect_uris: Array.from({ length: 21 }, (_, i) => `https://a${i}.example/cb`),
       }),
     });
     assert.equal(tooManyDcr.status, 400);
+    const tooManyBody = (await tooManyDcr.json()) as { error_description?: string };
+    assert.ok((tooManyBody.error_description ?? '').includes('at most 20'));
 
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
@@ -114,12 +116,19 @@ describe('Security, OAuth 2.1, Rate Limiting & Encrypted Token Store', () => {
     );
     assert.equal(plainPkce.status, 400);
 
-    // Valid GET /oauth/authorize yields CSRF cookie & CSP
+    // Valid GET /oauth/authorize yields CSRF cookie & CSP (without form-action) and same-origin referrer policy
     const authzGet = await app.request(
       `${BASE}/oauth/authorize?client_id=${client_id}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&code_challenge=${codeChallenge}&code_challenge_method=S256`
     );
     assert.equal(authzGet.status, 200);
-    assert.ok((authzGet.headers.get('content-security-policy') ?? '').includes("frame-ancestors 'none'"));
+    const referrerPolicy = authzGet.headers.get('referrer-policy');
+    assert.equal(referrerPolicy, 'same-origin');
+    assert.notEqual(referrerPolicy, 'no-referrer');
+    const csp = authzGet.headers.get('content-security-policy') ?? '';
+    assert.ok(csp.includes("frame-ancestors 'none'"));
+    assert.ok(csp.includes("default-src 'none'"));
+    assert.ok(csp.includes("base-uri 'none'"));
+    assert.doesNotMatch(csp, /form-action/i);
     const csrf = (authzGet.headers.get('set-cookie') ?? '').match(/x3_csrf=([^;]+)/)![1];
 
     // Wrong Origin rejected
@@ -140,6 +149,25 @@ describe('Security, OAuth 2.1, Rate Limiting & Encrypted Token Store', () => {
       }).toString(),
     });
     assert.equal(badOrigin.status, 403);
+
+    // Null Origin is still rejected
+    const nullOrigin = await app.request(`${BASE}/oauth/authorize`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: 'null',
+        Cookie: `x3_csrf=${csrf}`,
+      },
+      body: new URLSearchParams({
+        client_id,
+        redirect_uri: REDIRECT_URI,
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+        csrf_token: csrf,
+        passphrase: process.env.MCP_PASSPHRASE!,
+      }).toString(),
+    });
+    assert.equal(nullOrigin.status, 403);
 
     // Wrong passphrase rejected with 401
     const badPass = await app.request(`${BASE}/oauth/authorize`, {

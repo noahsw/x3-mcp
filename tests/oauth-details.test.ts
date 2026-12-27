@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import app from '../server.js';
+import { MAX_REDIRECT_URIS } from '../src/oauth.js';
 import { LocalFileStore, setStoreForTesting } from '../src/store.js';
 import type { OAuthClientRecord } from '../src/types.js';
 
@@ -313,6 +314,120 @@ describe('OAuth protocol details', () => {
         const res = await post(changes);
         assert.equal(res.status, 400, JSON.stringify(changes));
         assert.equal(res.headers.get('location'), null, JSON.stringify(changes));
+      }
+    });
+  });
+
+  describe('dynamic client registration', () => {
+    it('registers a Gemini-shaped client with 6 HTTPS callbacks and normalizes auth method to none', async () => {
+      const callbacks = [
+        'https://oauth-redirect.googleusercontent.com/r/one',
+        'https://oauth-redirect.googleusercontent.com/r/two',
+        'https://oauth-redirect-test.googleusercontent.com/r/one',
+        'https://oauth-redirect-test.googleusercontent.com/r/two',
+        'https://oauth-redirect-sandbox.googleusercontent.com/r/one',
+        'https://oauth-redirect-sandbox.googleusercontent.com/r/two',
+      ];
+      const res = await app.request(`${BASE}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...freshIp() },
+        body: JSON.stringify({
+          client_name: 'Gemini',
+          redirect_uris: callbacks,
+          token_endpoint_auth_method: 'client_secret_basic',
+        }),
+      });
+      assert.equal(res.status, 201);
+      const body = (await res.json()) as {
+        client_id: string;
+        redirect_uris: string[];
+        token_endpoint_auth_method: string;
+      };
+      assert.equal(typeof body.client_id, 'string');
+      assert.ok(body.client_id.length > 0);
+      assert.deepEqual(body.redirect_uris, callbacks);
+      assert.equal(body.token_endpoint_auth_method, 'none');
+    });
+
+    it('accepts MAX_REDIRECT_URIS callbacks and rejects MAX_REDIRECT_URIS + 1', async () => {
+      const atLimit = Array.from({ length: MAX_REDIRECT_URIS }, (_, i) => `https://a${i}.example/cb`);
+      const ok = await register(atLimit);
+      assert.equal(ok.status, 201);
+      const okBody = (await ok.json()) as { redirect_uris: string[] };
+      assert.deepEqual(okBody.redirect_uris, atLimit);
+
+      const overLimit = Array.from({ length: MAX_REDIRECT_URIS + 1 }, (_, i) => `https://a${i}.example/cb`);
+      const bad = await register(overLimit);
+      assert.equal(bad.status, 400);
+      const badBody = (await bad.json()) as { error: string; error_description: string };
+      assert.equal(badBody.error, 'invalid_client_metadata');
+      assert.match(badBody.error_description, /at most 20/);
+    });
+
+    it('logs rejected registrations with reason and callback hosts only (no paths or queries)', async () => {
+      const warnings: string[] = [];
+      const realWarn = console.warn;
+      console.warn = (...args: unknown[]) => void warnings.push(args.join(' '));
+      try {
+        const tooMany = [
+          'https://a0.example/secret-path?token=xyz',
+          ...Array.from({ length: MAX_REDIRECT_URIS }, (_, i) => `https://a${i + 1}.example/cb`),
+        ];
+        assert.equal((await register(tooMany)).status, 400);
+        assert.equal((await register(['http://insecure.example/private?key=1'])).status, 400);
+      } finally {
+        console.warn = realWarn;
+      }
+
+      assert.ok(
+        warnings.some((w) => w.includes('too_many_redirect_uris') && w.includes('a0.example')),
+        JSON.stringify(warnings)
+      );
+      assert.ok(
+        warnings.some((w) => w.includes('invalid_redirect_uri') && w.includes('insecure.example')),
+        JSON.stringify(warnings)
+      );
+      const joined = warnings.join('\n');
+      assert.equal(joined.includes('/secret-path'), false);
+      assert.equal(joined.includes('token=xyz'), false);
+      assert.equal(joined.includes('/private'), false);
+      assert.equal(joined.includes('key=1'), false);
+    });
+  });
+
+  describe('authorize page security headers', () => {
+    it('uses Referrer-Policy same-origin and omits form-action from CSP on GET and 401 POST', async () => {
+      const redirectUri = 'https://client.example.test/cb';
+      const { client_id } = (await (await register([redirectUri])).json()) as { client_id: string };
+      const q = new URLSearchParams({
+        client_id,
+        redirect_uri: redirectUri,
+        code_challenge: crypto.createHash('sha256').update('v'.repeat(43)).digest('base64url'),
+        code_challenge_method: 'S256',
+      });
+
+      const getRes = await app.request(`${BASE}/oauth/authorize?${q}`, { headers: freshIp() });
+      assert.equal(getRes.status, 200);
+      const cookie = getRes.headers.get('set-cookie')!.split(';')[0];
+      const csrf = (await getRes.text()).match(/name="csrf_token" value="([^"]+)"/)![1];
+
+      const postRes = await app.request(`${BASE}/oauth/authorize`, {
+        method: 'POST',
+        headers: { cookie, Origin: BASE, 'Content-Type': 'application/x-www-form-urlencoded', ...freshIp() },
+        body: new URLSearchParams({ ...Object.fromEntries(q), csrf_token: csrf, passphrase: 'wrong' }).toString(),
+      });
+      assert.equal(postRes.status, 401);
+
+      for (const [label, res] of [
+        ['GET', getRes],
+        ['POST 401', postRes],
+      ] as const) {
+        const referrerPolicy = res.headers.get('referrer-policy');
+        assert.equal(referrerPolicy, 'same-origin', label);
+        assert.notEqual(referrerPolicy, 'no-referrer', label);
+        const csp = res.headers.get('content-security-policy') ?? '';
+        assert.ok(csp.includes("frame-ancestors 'none'"), label);
+        assert.doesNotMatch(csp, /form-action/i, label);
       }
     });
   });

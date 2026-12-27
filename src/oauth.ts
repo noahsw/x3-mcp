@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { metric } from '@vercel/functions';
 import type { Context, Hono } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
 import { getStore } from './store.js';
@@ -32,6 +33,7 @@ const AUTHZ_GLOBAL_FAILURE_BUCKET = 'authz-fail:global';
 const DCR_IP_LIMIT = 10;
 const DCR_GLOBAL_LIMIT = 50;
 const DCR_WINDOW_SEC = 60 * 60;
+export const MAX_REDIRECT_URIS = 20;
 
 /** Shorter than this, an MCP_API_KEY is logged as weak (it still works). */
 const MIN_SIGNING_KEY_LENGTH = 32;
@@ -180,6 +182,29 @@ function isRegisteredRedirectUri(registered: string[], requested: string): boole
   });
 }
 
+function extractRedirectHosts(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, MAX_REDIRECT_URIS + 5).map((u) => {
+    if (typeof u !== 'string') return '<non-string>';
+    try {
+      return new URL(u).host || '<invalid>';
+    } catch {
+      return '<invalid>';
+    }
+  });
+}
+
+function logDcrRejection(reason: string, rawRedirectUris?: unknown): void {
+  metric('x3.oauth.register', 1, { outcome: 'rejected', reason });
+  if (rawRedirectUris === undefined) {
+    console.warn(`[auth] /oauth/register rejected (${reason})`);
+    return;
+  }
+  const count = Array.isArray(rawRedirectUris) ? rawRedirectUris.length : 0;
+  const hosts = extractRedirectHosts(rawRedirectUris);
+  console.warn(`[auth] /oauth/register rejected (${reason}): count=${count} hosts=${JSON.stringify(hosts)}`);
+}
+
 interface SignedTokenPayload {
   sub: string;
   typ: 'access' | 'refresh';
@@ -275,9 +300,12 @@ function setNoStoreHeaders(c: Context): void {
 function setHtmlSecurityHeaders(c: Context): void {
   setNoStoreHeaders(c);
   c.header('X-Frame-Options', 'DENY');
+  // Deliberately omit form-action: Chromium enforces it on redirects after a form POST,
+  // blocking the 302 callback redirect to the MCP client (and any hops after it).
+  // Redirect targets are already restricted to registered redirect_uris.
   c.header(
     'Content-Security-Policy',
-    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+    "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
   );
 }
 
@@ -408,6 +436,7 @@ export function registerOAuthRoutes(app: Hono): void {
     setNoStoreHeaders(c);
 
     if (process.env.MCP_DISABLE_DCR === 'true') {
+      logDcrRejection('registration_disabled');
       return c.json(
         { error: 'registration_disabled', error_description: 'Dynamic client registration is disabled' },
         403
@@ -418,6 +447,7 @@ export function registerOAuthRoutes(app: Hono): void {
     const ipHits = await getStore().incrementRateLimit(`dcr:${ip}`, DCR_WINDOW_SEC);
     const globalHits = await getStore().incrementRateLimit('dcr:global', DCR_WINDOW_SEC);
     if (ipHits > DCR_IP_LIMIT || globalHits > DCR_GLOBAL_LIMIT) {
+      logDcrRejection(ipHits > DCR_IP_LIMIT ? 'rate_limit_ip' : 'rate_limit_global');
       return c.json({ error: 'too_many_requests', error_description: 'Rate limit exceeded' }, 429);
     }
 
@@ -426,11 +456,21 @@ export function registerOAuthRoutes(app: Hono): void {
       redirect_uris?: unknown;
     };
 
-    if (!Array.isArray(body.redirect_uris) || body.redirect_uris.length === 0 || body.redirect_uris.length > 5) {
+    if (
+      !Array.isArray(body.redirect_uris) ||
+      body.redirect_uris.length === 0 ||
+      body.redirect_uris.length > MAX_REDIRECT_URIS
+    ) {
+      const reason = !Array.isArray(body.redirect_uris)
+        ? 'redirect_uris_not_array'
+        : body.redirect_uris.length === 0
+          ? 'redirect_uris_empty'
+          : 'too_many_redirect_uris';
+      logDcrRejection(reason, body.redirect_uris);
       return c.json(
         {
           error: 'invalid_client_metadata',
-          error_description: 'redirect_uris must be a non-empty array of at most 5 HTTPS (or http://127.0.0.1) URIs',
+          error_description: `redirect_uris must be a non-empty array of at most ${MAX_REDIRECT_URIS} HTTPS (or http://127.0.0.1) URIs`,
         },
         400
       );
@@ -440,6 +480,7 @@ export function registerOAuthRoutes(app: Hono): void {
       (u): u is string => typeof u === 'string' && isValidRedirectUri(u)
     );
     if (redirectUris.length !== body.redirect_uris.length) {
+      logDcrRejection('invalid_redirect_uri', body.redirect_uris);
       return c.json(
         {
           error: 'invalid_client_metadata',
@@ -463,6 +504,7 @@ export function registerOAuthRoutes(app: Hono): void {
       CLIENT_TTL_SEC
     );
 
+    metric('x3.oauth.register', 1, { outcome: 'success' });
     return c.json(
       {
         client_id: clientId,
